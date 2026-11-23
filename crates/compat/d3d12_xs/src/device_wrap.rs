@@ -163,12 +163,31 @@ unsafe extern "system" fn create_descriptor_heap(
     let real = unsafe { (*this).real };
     let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> i32 =
         unsafe { core::mem::transmute(*real_vtbl(real).add(14)) };
-    let hr = unsafe { f(real, pdesc, riid, ppv) };
+    let grown = if !pdesc.is_null() {
+        let raw = unsafe { *(pdesc as *const [u32; 4]) };
+        crate::global_bind::grow_heap_desc(&raw)
+    } else {
+        None
+    };
+    let mut hr = match &grown {
+        Some((gdesc, _)) => unsafe { f(real, gdesc.as_ptr() as *const c_void, riid, ppv) },
+        None => unsafe { f(real, pdesc, riid, ppv) },
+    };
+    let mut grew_ok = grown.is_some() && hr == S_OK;
+    if hr != S_OK && grown.is_some() {
+        hr = unsafe { f(real, pdesc, riid, ppv) };
+        grew_ok = false;
+    }
     if hr != S_OK && !pdesc.is_null() { let d = pdesc as *const u32; record("d3d12_xs", "CreateDescriptorHeap", &unsafe { format!("FAILED type={} num={} flags={:#x} node={:#x} hr={hr:#010x}", *d, *d.add(1), *d.add(2), *d.add(3)) }); }
     if hr == S_OK && !ppv.is_null() {
         // Keep the heap REAL (so it works when passed to SetDescriptorHeaps etc.);
         // patch the shared heap vtable once to fix the handle-getter ABI.
         crate::heap_wrap::ensure_patched(unsafe { *ppv });
+        if grew_ok {
+            if let Some((_, orig_num)) = grown {
+                unsafe { crate::global_bind::note_heap(real, *ppv, orig_num) };
+            }
+        }
         if (crate::rtcap::enabled() || crate::passcap::tables_on()) && !pdesc.is_null() {
             // Binding trace: remember shader-visible heaps (GPU handle -> CPU handle).
             let d = pdesc as *const u32;
@@ -1262,7 +1281,7 @@ pub fn pso_summary(pso: usize) -> Option<(usize, usize, String)> {
 // real device directly (ID3D12DeviceChild::GetDevice on a resource or command list returns
 // it) and views created that way would otherwise go unrecorded.
 static REAL_ORIG: [core::sync::atomic::AtomicUsize; 40] = [const { core::sync::atomic::AtomicUsize::new(0) }; 40];
-fn real_orig(slot: usize) -> usize {
+pub(crate) fn real_orig(slot: usize) -> usize {
     REAL_ORIG[slot].load(Ordering::Relaxed)
 }
 pub(crate) fn real_device_orig(slot: usize) -> usize {
@@ -1278,23 +1297,39 @@ unsafe extern "system" fn real_create_root_signature(real: *mut c_void, mask: u3
     let sent = core::cell::RefCell::new(Vec::<u8>::new());
     let mut gds = unsafe { crate::gds::patch_root_signature(blob, len) };
     let (gb, gl) = gds.as_ref().map_or((blob, len), |(b, _)| (b.as_ptr(), b.len()));
+    let mut gbl = unsafe { crate::global_bind::patch_root_signature(gb, gl) };
+    let (tb, tl) = gbl.as_ref().map_or((gb, gl), |(b, _)| (b.as_ptr(), b.len()));
     let cen = unsafe {
-        crate::centroid_bind::create(gb, gl, &|b, l| {
+        crate::centroid_bind::create(tb, tl, &|b, l| {
             *sent.borrow_mut() = copy(b, l);
             f(real, mask, b, l, riid, ppv)
         }, ppv)
     };
-    let mut hr = match (&cen, &gds) {
-        (Some(hr), _) => *hr,
-        (None, Some((b, _))) => {
+    let mut hr = match (&cen, &gbl, &gds) {
+        (Some(hr), _, _) => *hr,
+        (None, Some((b, _)), _) | (None, None, Some((b, _))) => {
             *sent.borrow_mut() = b.clone();
             unsafe { f(real, mask, b.as_ptr(), b.len(), riid, ppv) }
         }
-        (None, None) => {
+        (None, None, None) => {
             *sent.borrow_mut() = copy(blob, len);
             unsafe { f(real, mask, blob, len, riid, ppv) }
         }
     };
+    if hr < 0 && gbl.is_some() {
+        record("d3d12_xs", "global_bind", &format!("root signature with TbGlobal table rejected hr={hr:#010x}; retrying without TbGlobal"));
+        gbl = None;
+        hr = match &gds {
+            Some((b, _)) => {
+                *sent.borrow_mut() = b.clone();
+                unsafe { f(real, mask, b.as_ptr(), b.len(), riid, ppv) }
+            }
+            None => {
+                *sent.borrow_mut() = copy(blob, len);
+                unsafe { f(real, mask, blob, len, riid, ppv) }
+            }
+        };
+    }
     if hr < 0 && gds.is_some() {
         record("d3d12_xs", "gds", &format!("root signature with the GDS parameter rejected hr={hr:#010x}; created without GDS"));
         gds = None;
@@ -1309,6 +1344,7 @@ unsafe extern "system" fn real_create_root_signature(real: *mut c_void, mask: u3
     }
     if hr >= 0 && !ppv.is_null() {
         if let Some((_, idx)) = gds { crate::gds::note_root_signature(unsafe { *ppv }, idx) }
+        if let Some((_, idx)) = gbl { crate::global_bind::note_root_signature(unsafe { *ppv }, idx) }
         if cen.is_none() { crate::centroid_bind::forget(unsafe { *ppv }) }
     }
     if hr >= 0 && !ppv.is_null() && !blob.is_null() && len != 0 {
@@ -1394,44 +1430,74 @@ unsafe extern "system" fn real_evict(real: *mut c_void, n: u32, objs: *const *mu
     unsafe { f(real, n, objs) }
 }
 /// Patch the real device's method table (shared by every interface version of the device).
-unsafe fn patch_real_device(real: *mut c_void) {
+unsafe fn hook_real_slots(real: *mut c_void, hooks: &[(usize, usize)], what: &str) -> bool {
     extern "system" {
         fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
     }
+    let (Some(lo), Some(hi)) = (hooks.iter().map(|h| h.0).min(), hooks.iter().map(|h| h.0).max()) else {
+        return false;
+    };
+    let vt = unsafe { *(real as *const *mut usize) };
+    let span = (hi - lo + 1) * 8;
+    let mut old = 0u32;
+    if unsafe { VirtualProtect(vt.add(lo) as *mut c_void, span, 0x04, &mut old) } == 0 {
+        record("d3d12_xs", "bindtrace", &format!("could not unprotect the device method table - {what} not installed"));
+        return false;
+    }
+    for &(slot, f) in hooks {
+        REAL_ORIG[slot].store(unsafe { *vt.add(slot) }, Ordering::Relaxed);
+        unsafe { *vt.add(slot) = f };
+    }
+    let mut tmp = 0u32;
+    unsafe { VirtualProtect(vt.add(lo) as *mut c_void, span, old, &mut tmp) };
+    true
+}
+
+const IID_D3D12_DEVICE: Guid = Guid { d1: 0x1898_19f1, d2: 0x1db6, d3: 0x4b57, d4: [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7] };
+
+unsafe fn is_d3d12_device(obj: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    let qi: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(*(*(obj as *const *const usize))) };
+    let mut dev: *mut c_void = core::ptr::null_mut();
+    if unsafe { qi(obj, &IID_D3D12_DEVICE, &mut dev) } < 0 || dev.is_null() {
+        return false;
+    }
+    let release: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(*(*(dev as *const *const usize)).add(2)) };
+    unsafe { release(dev) };
+    true
+}
+
+static ROOT_SIG_HOOK: std::sync::Once = std::sync::Once::new();
+
+pub(crate) fn root_signature_hooked() -> bool {
+    ROOT_SIG_HOOK.is_completed()
+}
+
+unsafe fn patch_real_root_signature(real: *mut c_void) {
+    if ROOT_SIG_HOOK.is_completed() || !unsafe { is_d3d12_device(real) } {
+        return;
+    }
+    ROOT_SIG_HOOK.call_once(|| unsafe {
+        if hook_real_slots(real, &[(16, real_create_root_signature as usize)], "root-signature patching (GDS, TbGlobal, centroid, console stripping)") {
+            record("d3d12_xs", "global_bind", "root-signature hook installed on the real device method table");
+        }
+    });
+}
+
+unsafe fn patch_real_device(real: *mut c_void) {
     static DONE: std::sync::Once = std::sync::Once::new();
     DONE.call_once(|| unsafe {
-        let vt = *(real as *const *mut usize);
-        let hooks: [(usize, usize); 7] = [
-            (16, real_create_root_signature as usize),
+        let hooks: [(usize, usize); 6] = [
             (17, real_create_cbv as usize), (18, real_create_srv as usize), (19, real_create_uav as usize),
             (22, real_create_sampler as usize), (23, real_copy_descriptors as usize), (24, real_copy_descriptors_simple as usize),
         ];
-        let mut old = 0u32;
-        if VirtualProtect(vt.add(16) as *mut c_void, 9 * 8, 0x04, &mut old) == 0 {
-            record("d3d12_xs", "bindtrace", "could not unprotect the device method table - descriptor trace disabled");
-            return;
+        if hook_real_slots(real, &hooks, "descriptor trace") {
+            record("d3d12_xs", "bindtrace", "descriptor hooks installed on the real device method table");
         }
-        let full = crate::rtcap::enabled();
-        for (slot, f) in hooks {
-            if slot == 16 && !full {
-                continue;
-            }
-            REAL_ORIG[slot].store(*vt.add(slot), Ordering::Relaxed);
-            *vt.add(slot) = f;
-        }
-        let mut tmp = 0u32;
-        VirtualProtect(vt.add(16) as *mut c_void, 9 * 8, old, &mut tmp);
-        record("d3d12_xs", "bindtrace", "descriptor hooks installed on the real device method table");
-        if crate::hang_cap::on() {
-            let mut old2 = 0u32;
-            if VirtualProtect(vt.add(34) as *mut c_void, 2 * 8, 0x04, &mut old2) != 0 {
-                for (slot, f) in [(34usize, real_make_resident as usize), (35, real_evict as usize)] {
-                    REAL_ORIG[slot].store(*vt.add(slot), Ordering::Relaxed);
-                    *vt.add(slot) = f;
-                }
-                VirtualProtect(vt.add(34) as *mut c_void, 2 * 8, old2, &mut tmp);
-                record("d3d12_xs", "hang_cap", "MakeResident/Evict hooks installed on the real device method table");
-            }
+        if crate::hang_cap::on() && hook_real_slots(real, &[(34, real_make_resident as usize), (35, real_evict as usize)], "MakeResident/Evict hooks") {
+            record("d3d12_xs", "hang_cap", "MakeResident/Evict hooks installed on the real device method table");
         }
     });
 }
@@ -1785,6 +1851,8 @@ unsafe extern "system" fn create_compute_pso_sync(
             code.len(), u64::from_le_bytes(desc[0..8].try_into().unwrap()), cached.0, cached.1,
             u32::from_le_bytes(desc[0x30..0x34].try_into().unwrap()), std::thread::current().id(), memory_status(), dir.display()));
         unsafe { crate::cmdlist_x::dump_device_messages(real, "CreateComputePSO_X") };
+        let rs = u64::from_le_bytes(desc[0..8].try_into().unwrap()) as *mut c_void;
+        record("d3d12_xs", "global_bind", &format!("failed compute PSO root {:#x}: TbGlobal param {:?}", rs as usize, crate::global_bind::root_index(rs)));
     }
     hr
 }
@@ -2155,6 +2223,9 @@ pub fn wrap_device(real: *mut c_void) -> *mut c_void {
     if !real.is_null() {
         unsafe { crate::shader_xlat::probe_typed_atomic64(real) };
         crate::blend_probe::note_device(real);
+        if crate::global_bind::enabled() || crate::rtcap::enabled() || crate::passcap::tables_on() {
+            unsafe { patch_real_root_signature(real) };
+        }
     }
     if (crate::rtcap::enabled() || crate::passcap::tables_on()) && !real.is_null() {
         unsafe { patch_real_device(real) };
