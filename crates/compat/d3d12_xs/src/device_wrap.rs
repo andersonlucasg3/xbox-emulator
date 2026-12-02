@@ -160,6 +160,19 @@ unsafe extern "system" fn create_descriptor_heap(
     this: *mut DeviceWrapper, pdesc: *const c_void, riid: *const Guid, ppv: *mut *mut c_void,
 ) -> i32 {
     let xone_desc = crate::xone_heap::translate(pdesc); let pdesc = xone_desc.as_ref().map_or(pdesc, |d| d.as_ptr() as *const c_void);
+    let mut clamp_desc = [0u32; 4];
+    let pdesc = if !pdesc.is_null() {
+        let d = unsafe { *(pdesc as *const [u32; 4]) };
+        if d[0] == 0 && d[2] & 1 != 0 && d[1] > 1_000_000 {
+            clamp_desc = [0, 1_000_000, d[2], d[3]];
+            record("d3d12_xs", "CreateDescriptorHeap", &format!("clamped num={} -> 1000000", d[1]));
+            clamp_desc.as_ptr() as *const c_void
+        } else {
+            pdesc
+        }
+    } else {
+        pdesc
+    };
     let real = unsafe { (*this).real };
     let f: unsafe extern "system" fn(*mut c_void, *const c_void, *const Guid, *mut *mut c_void) -> i32 =
         unsafe { core::mem::transmute(*real_vtbl(real).add(14)) };
@@ -285,7 +298,21 @@ unsafe extern "system" fn create_command_list_x(
         unsafe { core::mem::transmute(*real_vtbl(real).add(12)) };
     let dma = !riid.is_null() && unsafe { *riid == crate::dma_list::IID_XBOX_DMA_COMMAND_LIST };
     let pc_riid = if dma { &crate::dma_list::IID_GRAPHICS_COMMAND_LIST as *const Guid } else { riid };
-    let hr = unsafe { f(real, node_mask, list_type, alloc, init_state, pc_riid, ppv) };
+    let riid_str = if riid.is_null() { "null".to_string() } else { unsafe { guid_str(&*riid) } };
+    let hr0 = unsafe { f(real, node_mask, list_type, alloc, init_state, pc_riid, ppv) };
+    let mut retry = String::new();
+    let mut hr = hr0;
+    if hr == E_NOINTERFACE && !dma {
+        let mut pc_list: *mut c_void = core::ptr::null_mut();
+        let hr2 = unsafe {
+            f(real, node_mask, list_type, alloc, init_state, &crate::dma_list::IID_GRAPHICS_COMMAND_LIST as *const Guid, &mut pc_list)
+        };
+        retry = format!(" retryPC={hr2:#010x}");
+        if hr2 == S_OK && !ppv.is_null() {
+            unsafe { *ppv = pc_list };
+            hr = S_OK;
+        }
+    }
     if hr == S_OK && !ppv.is_null() {
         // Hand the title a shim object (Xbox vtable layout + inert inline-buffer fields)
         // instead of the real PC command list; see cmdlist_wrap.
@@ -293,7 +320,14 @@ unsafe extern "system" fn create_command_list_x(
             *ppv = if dma { crate::dma_list::wrap(*ppv) } else { crate::cmdlist_wrap::wrap(*ppv) };
         }
     }
-    record("d3d12_xs", "CreateCommandList", &format!("nodeMask={node_mask} type={list_type} dma={dma} -> hr={hr:#010x}"));
+    static N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 || hr != S_OK || !retry.is_empty() {
+        record(
+            "d3d12_xs",
+            "CreateCommandList",
+            &format!("nodeMask={node_mask} type={list_type} dma={dma} riid={riid_str} -> hr0={hr0:#010x}{retry} hr={hr:#010x}"),
+        );
+    }
     hr
 }
 
