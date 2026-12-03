@@ -1,10 +1,46 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
 use std::collections::VecDeque;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use compat_common::record;
 
 use crate::device_wrap::{real_device, Guid};
+
+fn view_true_desc() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("TOMBOX_PLACED_VIEW_TRUE_DESC").ok().as_deref().map(str::trim), Some("0") | Some("off")))
+}
+
+fn note_view_true_desc(what: &str, res: usize, view: &[u8]) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    static TAIL: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    let dim = u32::from_le_bytes(view[4..8].try_into().unwrap());
+    let fmt = u32::from_le_bytes(view[0..4].try_into().unwrap());
+    let (first, count, stride) = if dim == 1 && view.len() >= 0x28 {
+        (
+            u64::from_le_bytes(view[0x10..0x18].try_into().unwrap()),
+            u32::from_le_bytes(view[0x18..0x1c].try_into().unwrap()),
+            u32::from_le_bytes(view[0x1c..0x20].try_into().unwrap()),
+        )
+    } else {
+        (0, 0, 0)
+    };
+    let off = crate::placed_offset::of(res);
+    let end = (first + count as u64) * stride as u64;
+    let tail = off.is_some_and(|o| stride != 0 && end > o.width);
+    if !(n < 8 || n.is_power_of_two() || (tail && TAIL.fetch_add(1, Ordering::Relaxed) < 16)) {
+        return;
+    }
+    record("d3d12_xs", what, &format!(
+        "#{n} real view create wrapped with the true resource desc: res={res:#x} format={fmt} view_dim={dim} first_element={first} num_elements={count} structure_byte_stride={stride}{}{} (page-shared buffer GetDesc reports the title width; the runtime validates the view range against it and removes the device when the range runs into the widened PC tail)",
+        match off {
+            Some(o) => format!(" placed_offset bytes={:#x} title_width={:#x} true_width={:#x}", o.bytes, o.width, o.width + o.bytes),
+            None => String::new(),
+        },
+        if tail { format!(" view_range_end={end:#x} exceeds_the_title_width") } else { String::new() }
+    ));
+}
 
 const S_OK: i32 = 0;
 const E_FAIL: i32 = 0x8000_4005u32 as i32;
@@ -513,7 +549,12 @@ unsafe extern "system" fn placed_srv_x(this: *mut c_void, rdesc: *const u8, desc
     unsafe { note_view_desc("CreatePlacedRawShaderResourceViewX", &view, res, rdesc, va, dest) };
     let real = unsafe { real_device(this) };
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u8, usize) = unsafe { core::mem::transmute(slot(real, DEV_CREATE_SRV)) };
-    unsafe { f(real, res as *mut c_void, view.as_ptr(), dest) };
+    if view_true_desc() {
+        note_view_true_desc("CreatePlacedRawShaderResourceViewX", res, &view);
+        unsafe { crate::placed_offset::with_true_desc(|| f(real, res as *mut c_void, view.as_ptr(), dest)) };
+    } else {
+        unsafe { f(real, res as *mut c_void, view.as_ptr(), dest) };
+    }
 }
 
 unsafe extern "system" fn placed_uav_x(this: *mut c_void, rdesc: *const u8, desc: *const u8, dest: usize) {
@@ -559,7 +600,12 @@ unsafe extern "system" fn placed_uav_x(this: *mut c_void, rdesc: *const u8, desc
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const u8, usize) = unsafe { core::mem::transmute(slot(real, DEV_CREATE_UAV)) };
     unsafe { normalize_view_desc("CreatePlacedRawUnorderedAccessViewX", &mut view, rdesc, false) };
     unsafe { note_view_desc("CreatePlacedRawUnorderedAccessViewX", &view, res, rdesc, va, dest) };
-    unsafe { f(real, res as *mut c_void, counter, view.as_ptr(), dest) };
+    if view_true_desc() {
+        note_view_true_desc("CreatePlacedUnorderedAccessViewX", res, &view);
+        unsafe { crate::placed_offset::with_true_desc(|| f(real, res as *mut c_void, counter, view.as_ptr(), dest)) };
+    } else {
+        unsafe { f(real, res as *mut c_void, counter, view.as_ptr(), dest) };
+    }
 }
 
 unsafe extern "system" fn committed_x(
@@ -763,7 +809,11 @@ unsafe extern "system" fn gated_uav_x(this: *mut c_void, res: *mut c_void, _coun
     }
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const u8, usize) =
         unsafe { core::mem::transmute(slot(this, DEV_CREATE_UAV)) };
-    unsafe { f(this, res, core::ptr::null_mut(), desc, dest) }
+    if view_true_desc() {
+        unsafe { crate::placed_offset::with_true_desc(|| f(this, res, core::ptr::null_mut(), desc, dest)) }
+    } else {
+        unsafe { f(this, res, core::ptr::null_mut(), desc, dest) }
+    }
 }
 
 pub fn fences_done(n: usize, any: bool, mask: &mut [u64], mut complete: impl FnMut(usize) -> bool) -> bool {
