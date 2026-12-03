@@ -113,6 +113,7 @@ unsafe fn qi_out(ppv: *mut *mut c_void, obj: *mut c_void) {
 macro_rules! trap {
     ($name:ident, $iface:expr, $slot:expr) => {
         unsafe extern "system" fn $name(this: *mut c_void) -> i32 {
+            crate::io_trace::trap($iface, $slot);
             log_fatal($iface, $slot, this as usize);
             E_NOTIMPL
         }
@@ -441,21 +442,34 @@ unsafe extern "system" fn file_get_handle(this: *mut c_void) -> isize {
     let o = unsafe { &*(this as *const FileObj) };
     match o.inner.handle() {
         Some(f) => match dup_handle(f.as_raw_handle() as isize) {
-            Ok(h) => h,
+            Ok(h) => {
+                crate::io_trace::trace("IDStorageFileX::GetHandle", S_OK, o.inner.id as u64, &format!("file id={} -> handle={h:#x}", o.inner.id));
+                h
+            }
             Err(hr) => {
                 report("IDStorageFileX::GetHandle", hr, "DuplicateHandle failed");
                 0
             }
         },
-        None => 0,
+        None => {
+            crate::io_trace::trace(
+                "IDStorageFileX::GetHandle",
+                E_DSTORAGE_INVALID_FILE_HANDLE,
+                o.inner.id as u64,
+                &format!("file id={} closed", o.inner.id),
+            );
+            0
+        }
     }
 }
 
 unsafe extern "system" fn file_get_id(this: *mut c_void) -> u32 {
     let o = unsafe { &*(this as *const FileObj) };
     if o.inner.handle().is_some() {
+        crate::io_trace::trace("IDStorageFileX::GetId", S_OK, o.inner.id as u64, &format!("file id={}", o.inner.id));
         o.inner.id
     } else {
+        crate::io_trace::trace("IDStorageFileX::GetId", E_DSTORAGE_INVALID_FILE_HANDLE, o.inner.id as u64, &format!("file id={} closed", o.inner.id));
         u32::MAX
     }
 }
@@ -548,15 +562,45 @@ unsafe extern "system" fn status_release(this: *mut c_void) -> u32 {
 unsafe extern "system" fn status_is_complete(this: *mut c_void, index: u32) -> bool {
     let o = unsafe { &*(this as *const StatusObj) };
     match o.inner.slots.get(index as usize) {
-        Some(s) => s.load(Ordering::Acquire) != E_PENDING,
-        None => false,
+        Some(s) => {
+            let hr = s.load(Ordering::Acquire);
+            if hr != E_PENDING {
+                crate::io_trace::trace(
+                    "IDStorageStatusArrayX::IsComplete",
+                    hr,
+                    (this as usize as u64) | index as u64,
+                    &format!("array='{}' index={index} -> true", o.inner.name),
+                );
+            }
+            hr != E_PENDING
+        }
+        None => {
+            crate::io_trace::trace(
+                "IDStorageStatusArrayX::IsComplete",
+                E_DSTORAGE_INDEX_BOUND,
+                index as u64,
+                &format!("array='{}' index={index} out of range", o.inner.name),
+            );
+            false
+        }
     }
 }
 
 unsafe extern "system" fn status_get_hresult(this: *mut c_void, index: u32) -> i32 {
     let o = unsafe { &*(this as *const StatusObj) };
     match o.inner.slots.get(index as usize) {
-        Some(s) => s.load(Ordering::Acquire),
+        Some(s) => {
+            let hr = s.load(Ordering::Acquire);
+            if hr != E_PENDING {
+                crate::io_trace::trace(
+                    "IDStorageStatusArrayX::GetHResult",
+                    hr,
+                    (this as usize as u64) | index as u64,
+                    &format!("array='{}' index={index}", o.inner.name),
+                );
+            }
+            hr
+        }
         None => {
             report("IDStorageStatusArrayX::GetHResult", E_DSTORAGE_INDEX_BOUND, &format!("index {index} >= capacity {}", o.inner.slots.len()));
             E_DSTORAGE_INDEX_BOUND
@@ -756,6 +800,21 @@ impl QueueInner {
                     Some(hr) => hr,
                     None => self.request_hr(seq, &req, file.as_deref(), pre_error),
                 };
+                if crate::io_trace::enabled() {
+                    let (fid, fname) = match file.as_ref() {
+                        Some(f) => (f.id as u64, String::from_utf16_lossy(&f.path)),
+                        None => (0, String::new()),
+                    };
+                    crate::io_trace::trace(
+                        "IDStorageQueueX::request",
+                        hr,
+                        (fid << 40) | ((req.source_size as u64 >> 16) & 0xffff),
+                        &format!(
+                            "queue='{}' file='{fname}' options={:#x} off={:#x} size={:#x} dst={:#x} dsize={:#x} tag={:#x}",
+                            self.name, req.options, req.source_offset, req.source_size, req.destination, req.destination_size, req.cancellation_tag
+                        ),
+                    );
+                }
                 if hr < 0 {
                     if err_since_status.is_none() {
                         *err_since_status = Some(hr);
@@ -1081,6 +1140,23 @@ unsafe extern "system" fn queue_enqueue_request(this: *mut c_void, preq: *const 
         }
     }
     let entry = Entry::Request { seq: q.next_seq(), req, file, pre_error };
+    if crate::io_trace::enabled() {
+        if let Entry::Request { req, file, pre_error, .. } = &entry {
+            let (fid, fname) = match file.as_ref() {
+                Some(f) => (f.id as u64, String::from_utf16_lossy(&f.path)),
+                None => (0, String::new()),
+            };
+            crate::io_trace::trace(
+                "IDStorageQueueX::EnqueueRequest",
+                pre_error.unwrap_or(S_OK),
+                (fid << 40) | ((req.source_size as u64 >> 16) & 0xffff),
+                &format!(
+                    "queue='{}' file='{fname}' options={:#x} off={:#x} size={:#x} dst={:#x} dsize={:#x} tag={:#x}",
+                    q.name, req.options, req.source_offset, req.source_size, req.destination, req.destination_size, req.cancellation_tag
+                ),
+            );
+        }
+    }
     if q.enqueue(entry).is_err() {
         report("IDStorageQueueX::EnqueueRequest", E_DSTORAGE_QUEUE_CLOSED, &format!("queue '{}'", q.name));
     }
@@ -1103,6 +1179,12 @@ unsafe extern "system" fn queue_enqueue_status(this: *mut c_void, array: *mut c_
         report("IDStorageQueueX::EnqueueStatus", E_DSTORAGE_INDEX_BOUND, &format!("index {index} >= capacity {}", arr.slots.len()));
         return;
     }
+    crate::io_trace::trace(
+        "IDStorageQueueX::EnqueueStatus",
+        S_OK,
+        (array as usize as u64) | index as u64,
+        &format!("queue='{}' array='{}' index={index}", q.name, arr.name),
+    );
     arr.slots[index as usize].store(E_PENDING, Ordering::Release);
     if let Err(Entry::Status { array, index }) = q.enqueue(Entry::Status { array: arr, index }) {
         array.slots[index as usize].store(E_DSTORAGE_QUEUE_CLOSED, Ordering::Release);
@@ -1141,11 +1223,24 @@ unsafe extern "system" fn queue_enqueue_signal(this: *mut c_void, fence: *mut c_
     }
     if q.enqueue(Entry::Signal { fence: pc, raw: fence as u64, value }).is_err() {
         report("IDStorageQueueX::EnqueueSignal", E_DSTORAGE_QUEUE_CLOSED, &format!("queue '{}'", q.name));
+    } else {
+        crate::io_trace::trace(
+            "IDStorageQueueX::EnqueueSignal",
+            S_OK,
+            value,
+            &format!("queue='{}' fence={fence:p} value={value}", q.name),
+        );
     }
 }
 
 unsafe extern "system" fn queue_submit(this: *mut c_void) {
     let q = &unsafe { queue(this) }.inner;
+    crate::io_trace::trace(
+        "IDStorageQueueX::Submit",
+        S_OK,
+        (q.name.as_ptr() as u64) << 8,
+        &format!("queue='{}' completed={}", q.name, q.completed.load(Ordering::Relaxed)),
+    );
     if !q.submit() {
         report("IDStorageQueueX::Submit", E_DSTORAGE_QUEUE_CLOSED, &format!("queue '{}'", q.name));
     }
@@ -1166,6 +1261,7 @@ unsafe extern "system" fn queue_cancel(this: *mut c_void, mask: u64, value: u64)
 
 unsafe extern "system" fn queue_close(this: *mut c_void) {
     let q = &unsafe { queue(this) }.inner;
+    crate::io_trace::trace("IDStorageQueueX::Close", S_OK, this as usize as u64, &format!("queue='{}'", q.name));
     if !q.close() {
         report("IDStorageQueueX::Close", E_DSTORAGE_QUEUE_CLOSED, &format!("queue '{}' already closed", q.name));
     }
@@ -1173,6 +1269,7 @@ unsafe extern "system" fn queue_close(this: *mut c_void) {
 
 unsafe extern "system" fn queue_get_error_event(this: *mut c_void) -> isize {
     let q = &unsafe { queue(this) }.inner;
+    crate::io_trace::trace("IDStorageQueueX::GetErrorEvent", S_OK, this as usize as u64, &format!("queue='{}'", q.name));
     if q.closed.load(Ordering::Acquire) {
         report("IDStorageQueueX::GetErrorEvent", E_DSTORAGE_QUEUE_CLOSED, &format!("queue '{}'", q.name));
         return 0;
@@ -1198,11 +1295,18 @@ unsafe extern "system" fn queue_retrieve_error_record(this: *mut c_void, out: *m
     }
     let mut rec = [0u8; XERROR_RECORD_SIZE];
     q.write_error_record(&mut rec);
+    crate::io_trace::trace(
+        "IDStorageQueueX::RetrieveErrorRecord",
+        S_OK,
+        this as usize as u64,
+        &format!("queue='{}' errors={} first_hr={:#010x}", q.name, q.errors.lock().unwrap_or_else(|e| e.into_inner()).count, i32::from_le_bytes([rec[8], rec[9], rec[10], rec[11]])),
+    );
     unsafe { core::ptr::copy_nonoverlapping(rec.as_ptr(), out, XERROR_RECORD_SIZE) };
 }
 
 unsafe extern "system" fn queue_query(this: *mut c_void, out: *mut u8) {
     let q = &unsafe { queue(this) }.inner;
+    crate::io_trace::trace("IDStorageQueueX::Query", S_OK, this as usize as u64, &format!("queue='{}'", q.name));
     if out.is_null() {
         report("IDStorageQueueX::Query", E_POINTER, "null info");
         return;

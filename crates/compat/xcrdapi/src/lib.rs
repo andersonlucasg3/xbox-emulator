@@ -1,5 +1,6 @@
 pub mod abi;
 pub mod objects;
+pub mod io_trace;
 pub mod request;
 pub mod bcpack;
 pub mod stats;
