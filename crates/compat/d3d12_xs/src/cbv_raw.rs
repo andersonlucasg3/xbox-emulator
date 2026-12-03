@@ -18,6 +18,9 @@ const SRV_DIMENSION_BUFFER: u32 = 1;
 const DEFAULT_MAPPING: u32 = 0x1688;
 const BUFFER_SRV_FLAG_RAW: u32 = 1;
 const DEVICE_CREATE_SRV: usize = 18;
+const DEVICE_GDRR: usize = 37;
+const RESOURCE_GET_DESC: usize = 10;
+const RESOURCE_DIMENSION_BUFFER: u32 = 1;
 
 static PREV_RS: AtomicUsize = AtomicUsize::new(0);
 static PREV_CBV: AtomicUsize = AtomicUsize::new(0);
@@ -212,6 +215,140 @@ fn patch_blob_with(blob: &[u8], roots: bool) -> Result<Option<(Vec<u8>, RsPatch)
     Ok(Some((crate::bl_alias::replace_rts0(blob, &body)?, p)))
 }
 
+fn raw_view_clamp() -> bool {
+    static CLAMP: OnceLock<bool> = OnceLock::new();
+    *CLAMP.get_or_init(|| std::env::var("TOMBOX_RAW_VIEW_CLAMP").map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off")).unwrap_or(true))
+}
+
+unsafe fn real_buffer_desc(res: usize) -> Option<(u32, u64)> {
+    if res == 0 {
+        return None;
+    }
+    let get = unsafe { vslot(res as *mut c_void, RESOURCE_GET_DESC) };
+    if get == 0 {
+        return None;
+    }
+    let mut d = [0u8; 0x38];
+    crate::placed_offset::with_true_desc(|| {
+        let f: unsafe extern "system" fn(*mut c_void, *mut u8) -> *mut u8 = unsafe { core::mem::transmute(get) };
+        unsafe { f(res as *mut c_void, d.as_mut_ptr()) };
+    });
+    Some((u32::from_le_bytes(d[0..4].try_into().unwrap()), u64::from_le_bytes(d[0x10..0x18].try_into().unwrap())))
+}
+
+fn clamp_raw_view(off: u64, size: u32, entry_len: u64, dim: u32, real_bytes: u64) -> Result<(u32, Option<u32>), String> {
+    if dim != RESOURCE_DIMENSION_BUFFER {
+        return Err(format!("its PC resource is not a buffer (Dimension={dim}, SizeInBytes={real_bytes:#x})"));
+    }
+    if real_bytes == 0 {
+        return Err("its PC resource reports SizeInBytes=0".to_string());
+    }
+    if off >= real_bytes {
+        return Err(format!("offset {off:#x} is past its PC resource SizeInBytes {real_bytes:#x}"));
+    }
+    let want = (size as u64).min(entry_len.saturating_sub(off)) / 4;
+    let n = (want * 4).min(real_bytes - off) / 4;
+    if want == 0 || n == 0 {
+        return Err(format!("the PC resource has {:#x} bytes left at offset {off:#x} and no 32-bit element fits", real_bytes - off));
+    }
+    Ok((n as u32, (n != want || real_bytes < entry_len).then_some(want as u32)))
+}
+
+fn note_raw_view_clamp(loc: u64, size: u32, res: usize, off: u64, entry_len: u64, dim: u32, real_bytes: u64, old: u32, new: u32) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 12 || n.is_power_of_two() {
+        record("d3d12_xs", "cbv_raw", &format!("raw SRV clamp #{n}: BufferLocation={loc:#x} size {size} resource {res:#x} at +{off:#x} of a {entry_len:#x}-byte entry, PC desc Dimension={dim} SizeInBytes={real_bytes:#x}: NumElements {old} -> {new}"));
+    }
+}
+
+fn raw_view_ring_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOMBOX_RAW_VIEW_RING").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+#[derive(Clone, Copy)]
+struct ViewRec {
+    loc: u64,
+    size: u32,
+    res: usize,
+    dest: usize,
+    first: u64,
+    num: u32,
+    entry_len: u64,
+    off: u64,
+    dim: u32,
+    real_bytes: u64,
+    gdrr: i32,
+    heap: Option<[u32; 5]>,
+}
+
+static VIEW_RING: std::sync::Mutex<Vec<ViewRec>> = std::sync::Mutex::new(Vec::new());
+const VIEW_RING_CAP: usize = 64;
+
+unsafe fn gdrr_of(dev: *mut c_void) -> i32 {
+    let reason: unsafe extern "system" fn(*mut c_void) -> i32 = unsafe { core::mem::transmute(vslot(dev, DEVICE_GDRR)) };
+    unsafe { reason(dev) }
+}
+
+unsafe fn resource_heap(res: usize) -> Option<[u32; 5]> {
+    if res == 0 {
+        return None;
+    }
+    let p = unsafe { vslot(res as *mut c_void, 14) };
+    if p == 0 {
+        return None;
+    }
+    let f: unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32) -> i32 = unsafe { core::mem::transmute(p) };
+    let mut props = [0u32; 5];
+    let mut flags = 0u32;
+    if unsafe { f(res as *mut c_void, props.as_mut_ptr(), &mut flags) } < 0 {
+        return None;
+    }
+    Some([props[0], props[1], props[2], props[3], flags])
+}
+
+fn note_raw_view_ring(loc: u64, size: u32, res: usize, dest: usize, d: &[u8; 40], gdrr: i32) {
+    let mut rec = ViewRec {
+        loc,
+        size,
+        res,
+        dest,
+        first: u64::from_le_bytes(d[16..24].try_into().unwrap()) / 4,
+        num: u32::from_le_bytes(d[24..28].try_into().unwrap()),
+        entry_len: 0,
+        off: 0,
+        dim: 0,
+        real_bytes: 0,
+        gdrr,
+        heap: None,
+    };
+    if let Some((e, off)) = crate::gpu_va::lookup(loc) {
+        rec.entry_len = e.len;
+        rec.off = off;
+    }
+    if let Some((dim, real_bytes)) = unsafe { real_buffer_desc(res) } {
+        rec.dim = dim;
+        rec.real_bytes = real_bytes;
+    }
+    rec.heap = unsafe { resource_heap(res) };
+    let mut g = VIEW_RING.lock().unwrap_or_else(|e| e.into_inner());
+    if g.len() == VIEW_RING_CAP {
+        g.remove(0);
+    }
+    g.push(rec);
+}
+
+fn dump_raw_view_ring(why: &str) {
+    let recs: Vec<ViewRec> = VIEW_RING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    record("d3d12_xs", "cbv_raw_ring", &format!("raw SRV ring dump ({why}): {} view(s), oldest first", recs.len()));
+    for (i, r) in recs.iter().enumerate() {
+        record("d3d12_xs", "cbv_raw_ring", &format!(
+            "#{i}: loc={:#x} size={} res={:#x} dest={:#x} FirstElement={} NumElements={} entry_len={:#x} off={:#x} PC_dim={} PC_SizeInBytes={:#x} heap={:?} gdrr_before={:#010x}",
+            r.loc, r.size, r.res, r.dest, r.first, r.num, r.entry_len, r.off, r.dim, r.real_bytes, r.heap, r.gdrr));
+    }
+}
+
 pub fn raw_view(loc: u64, size: u32, lookup: &dyn Fn(u64) -> Option<(crate::gpu_va::Entry, u64)>) -> Result<(usize, [u8; 40]), String> {
     let mut d = [0u8; 40];
     wr(&mut d, 0, DXGI_R32_TYPELESS);
@@ -225,6 +362,7 @@ pub fn raw_view(loc: u64, size: u32, lookup: &dyn Fn(u64) -> Option<(crate::gpu_
         return Err(format!("CBV BufferLocation {loc:#x} is not 16-byte aligned (the console V# base granularity)"));
     }
     let (e, off) = lookup(loc).ok_or_else(|| format!("CBV BufferLocation {loc:#x} is not inside any known buffer"))?;
+    let res = e.res;
     if !e.buffer {
         return Err(format!("CBV BufferLocation {loc:#x} lies in a texture resource {:#x}", e.res));
     }
@@ -236,9 +374,25 @@ pub fn raw_view(loc: u64, size: u32, lookup: &dyn Fn(u64) -> Option<(crate::gpu_
     if n == 0 {
         return Err(format!("CBV BufferLocation {loc:#x} size {size} leaves no data in its resource ({avail} bytes left)"));
     }
+    let n = if raw_view_clamp() && !cfg!(test) {
+        match unsafe { real_buffer_desc(res) } {
+            Some((dim, real_bytes)) => match clamp_raw_view(off, size, e.len, dim, real_bytes) {
+                Ok((clamped, changed)) => {
+                    if let Some(old) = changed {
+                        note_raw_view_clamp(loc, size, res, off, e.len, dim, real_bytes, old, clamped);
+                    }
+                    clamped
+                }
+                Err(why) => return Err(format!("CBV BufferLocation {loc:#x} in resource {res:#x} cannot become a raw SRV: {why}")),
+            },
+            None => return Err(format!("CBV BufferLocation {loc:#x}: resource {res:#x} has no readable PC description")),
+        }
+    } else {
+        n as u32
+    };
     d[16..24].copy_from_slice(&(off / 4).to_le_bytes());
-    wr(&mut d, 24, n as u32);
-    Ok((e.res, d))
+    wr(&mut d, 24, n);
+    Ok((res, d))
 }
 
 
@@ -309,16 +463,32 @@ unsafe extern "system" fn create_cbv(this: *mut c_void, pdesc: *const u8, dest: 
         unsafe { (core::ptr::read_unaligned(pdesc as *const u64), core::ptr::read_unaligned(pdesc.add(8) as *const u32)) }
     };
     let real = unsafe { real_of(this) };
+    let ring = raw_view_ring_on();
+    let before = if ring { unsafe { gdrr_of(real) } } else { 0 };
     match raw_view(loc, size, &crate::gpu_va::lookup) {
         Ok((res, d)) => {
+            if ring {
+                note_raw_view_ring(loc, size, res, dest, &d, before);
+            }
             let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u8, usize) = unsafe { core::mem::transmute(vslot(real, DEVICE_CREATE_SRV)) };
-            unsafe { f(real, res as *mut c_void, d.as_ptr(), dest) };
+            if raw_view_clamp() {
+                crate::placed_offset::with_true_desc(|| unsafe { f(real, res as *mut c_void, d.as_ptr(), dest) });
+            } else {
+                unsafe { f(real, res as *mut c_void, d.as_ptr(), dest) };
+            }
+            if ring {
+                let after = unsafe { gdrr_of(real) };
+                if before == 0 && after != 0 {
+                    dump_raw_view_ring(&format!("the view above removed the device (GDRR after={after:#010x})"));
+                }
+            }
             unsafe { crate::ecl_probe::after_device_call(real, "CreateConstantBufferView (raw SRV)", || format!("BufferLocation={loc:#x} size {size} res={res:#x} dest={dest:#x}")) };
         }
         Err(e) => {
             static N: AtomicUsize = AtomicUsize::new(0);
-            if N.fetch_add(1, Ordering::Relaxed) < 16 {
-                record("d3d12_xs", "cbv_raw", &format!("{e}; descriptor {dest:#x} left unwritten"));
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 16 || n.is_power_of_two() {
+                record("d3d12_xs", "cbv_raw", &format!("{e}; descriptor {dest:#x} left unwritten (#{n})"));
             }
         }
     }
@@ -838,6 +1008,17 @@ void main() {
         assert!(inherit_plan(&regs, 1 | 1 << 5 | 1 << 6, &last).is_empty());
         let partial: std::collections::HashMap<u32, u64> = [(5u32, 0x2000u64)].into_iter().collect();
         assert_eq!(inherit_plan(&regs, 0, &partial), vec![(5, 0x2000)]);
+    }
+
+    #[test]
+    fn raw_view_clamp_keeps_the_descriptor_inside_the_pc_resource() {
+        assert_eq!(clamp_raw_view(0x100, 144, 0x1000, 1, 0x1000), Ok((36, None)));
+        assert_eq!(clamp_raw_view(0x100, 144, 0x1000, 1, 0x120), Ok((8, Some(36))));
+        assert_eq!(clamp_raw_view(0x100, 144, 0x1000, 1, 0x2000), Ok((36, None)));
+        assert!(clamp_raw_view(0x100, 144, 0x1000, 3, 0x1000).unwrap_err().contains("not a buffer"));
+        assert!(clamp_raw_view(0x200, 144, 0x1000, 1, 0x200).unwrap_err().contains("past"));
+        assert!(clamp_raw_view(0x100, 144, 0x1000, 1, 0).unwrap_err().contains("SizeInBytes=0"));
+        assert!(clamp_raw_view(0x100, 144, 0x1000, 1, 0x102).unwrap_err().contains("no 32-bit element"));
     }
 
     #[test]

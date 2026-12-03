@@ -50,6 +50,14 @@ pub fn forget(res: usize) {
         t.watched.remove(&res);
         t.uav_buffers.remove(&res);
     });
+    if life_on() {
+        compat_common::record("d3d12_xs", "gpu_va.life", &format!("release res={res:#x}"));
+    }
+}
+
+fn life_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOMBOX_GPU_VA_LIFE").map(|v| v.trim() == "1").unwrap_or(false))
 }
 
 const GUID_TB_GPU_VA_WATCH: crate::device_wrap::Guid = crate::device_wrap::Guid { d1: 0x5c3e_91a7, d2: 0x6b0d, d3: 0x4f2a, d4: [0x8e, 0x47, 0x1d, 0x93, 0xc2, 0x5a, 0x70, 0xe4] };
@@ -111,6 +119,9 @@ unsafe fn watch(res: *mut c_void) {
     if unsafe { set(res, &GUID_TB_GPU_VA_WATCH, w as *mut c_void) } < 0 {
         unsafe { (*w).armed.store(false, Ordering::Release) };
         with(|t| t.watched.remove(&(res as usize)));
+        if life_on() {
+            compat_common::record("d3d12_xs", "gpu_va.life", &format!("watch FAILED for res={res:p}; its ranges can outlive it"));
+        }
     }
     unsafe { watch_rel(w) };
 }
@@ -478,6 +489,9 @@ pub unsafe fn note_resource(real_device: *mut c_void, res: *mut c_void, desc: &[
         }
         if let Some(x) = placed_va {
             insert(Entry { start: x, len: width, res: res as usize, buffer: true });
+        }
+        if life_on() {
+            compat_common::record("d3d12_xs", "gpu_va.life", &format!("create res={res:p} va={pc_va:#x} width={width:#x} placed={placed_va:?}"));
         }
         crate::va_census::note(res as usize, desc, placed_va.unwrap_or(pc_va), width, placed_va.is_some());
         crate::firstuse::note(res as usize, crate::firstuse::CREATE);
