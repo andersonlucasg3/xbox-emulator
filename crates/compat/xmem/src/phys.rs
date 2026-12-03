@@ -131,6 +131,8 @@ struct State {
 }
 
 static S: Mutex<Option<State>> = Mutex::new(None);
+static MAPN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ALLOCN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 fn with<R>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = S.lock().unwrap_or_else(|e| e.into_inner());
@@ -196,6 +198,40 @@ fn query(addr: usize) -> Option<MemoryBasicInformation> {
     if n == 0 { None } else { Some(m) }
 }
 
+fn vq_summary(lo: usize, hi: usize) -> String {
+    let mut s = String::new();
+    let mut a = lo;
+    let mut n = 0usize;
+    while a < hi && n < 8 {
+        let Some(m) = query(a) else {
+            s.push_str(" vqfail");
+            break;
+        };
+        s.push_str(&format!(" [+{:#x} b={:#x} ab={:#x} sz={:#x} st={:#x} pr={:#x} ty={:#x}]", a - lo, m.base, m.alloc_base, m.region_size, m.state, m.protect, m.kind));
+        if m.region_size == 0 {
+            break;
+        }
+        a = m.base + m.region_size;
+        n += 1;
+    }
+    let mut count = n;
+    while a < hi && count < 4096 {
+        let Some(m) = query(a) else { break };
+        if m.region_size == 0 {
+            break;
+        }
+        a = m.base + m.region_size;
+        count += 1;
+    }
+    s.push_str(&format!(" regions={count}"));
+    s
+}
+
+pub fn pfn_4k() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOMBOX_XMEM_PFN_4K").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
 pub fn allocate(n: usize) -> Option<Vec<u64>> {
     if n == 0 {
         return Some(Vec::new());
@@ -205,17 +241,25 @@ pub fn allocate(n: usize) -> Option<Vec<u64>> {
     if h == 0 {
         return None;
     }
-    Some(with(|s| {
+    let step = if pfn_4k() { (PAGE / 0x1000) as u64 } else { 1 };
+    let out = with(|s| {
         let sid = s.next_section;
         s.next_section += 1;
         s.sections.insert(sid, Section { handle: h, live: n });
         let base = s.next_pfn;
-        s.next_pfn += n as u64;
+        s.next_pfn += n as u64 * step;
         (0..n as u64).map(|i| {
-            s.pfns.insert(base + i, (sid, i * PAGE as u64));
-            base + i
-        }).collect()
-    }))
+            let pfn = base + i * step;
+            s.pfns.insert(pfn, (sid, i * PAGE as u64));
+            pfn
+        }).collect::<Vec<u64>>()
+    });
+    if n >= 64 && crate::virt::trace_n(&ALLOCN, 600) {
+        let first = out.first().copied().unwrap_or(0);
+        let last = out.last().copied().unwrap_or(0);
+        crate::virt::trace_raw("AllocatePhysicalPages", &format!("pages={n} bytes={bytes:#x} step={step} -> first={first:#x} last={last:#x}"));
+    }
+    Some(out)
 }
 
 pub fn free(pfns: &[u64]) -> bool {
@@ -417,10 +461,15 @@ pub fn map(pages: &[(usize, Option<u64>)]) -> bool {
     if let (Some(lo), Some(hi)) = (pages.iter().map(|p| p.0 & !(PAGE - 1)).min(), pages.iter().map(|p| p.0 & !(PAGE - 1)).max()) {
         crate::epoch::bump_range(lo, hi + PAGE);
     }
+    let log = pages.len() >= 64 && crate::virt::trace_n(&MAPN, 3000);
+    let mut note = String::new();
     let ok = with(|s| {
         let mut ok = true;
         unsafe { runs::release_covered(s, pages) };
         for (i, j) in runs::groups(s, pages) {
+            if log {
+                note.push_str(&format!(" [{i}..{j} f={:#x} l={:#x}]", pages[i].1.unwrap_or(0), pages[j - 1].1.unwrap_or(0)));
+            }
             if j - i > 1 && unsafe { runs::try_map_run(s, &pages[i..j]) } {
                 continue;
             }
@@ -434,6 +483,10 @@ pub fn map(pages: &[(usize, Option<u64>)]) -> bool {
     });
     if let (Some(lo), Some(hi)) = (pages.iter().map(|p| p.0 & !(PAGE - 1)).min(), pages.iter().map(|p| p.0 & !(PAGE - 1)).max()) {
         crate::epoch::bump_range(lo, hi + PAGE);
+        if log {
+            let vq = vq_summary(lo, hi + PAGE);
+            crate::virt::trace_raw("MapPhysicalPages", &format!("va={lo:#x}..{:#x} size={:#x} pages={} groups={note} ok={ok} vq={vq}", hi + PAGE, hi + PAGE - lo, pages.len()));
+        }
     }
     for &(va, pfn) in pages {
         if pfn.is_some() {

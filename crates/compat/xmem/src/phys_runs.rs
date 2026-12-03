@@ -14,6 +14,7 @@ struct Runs {
 }
 
 static R: Mutex<Runs> = Mutex::new(Runs { runs: BTreeMap::new(), fragmented: BTreeSet::new() });
+static RUNN: AtomicU64 = AtomicU64::new(0);
 static MERGED: AtomicU64 = AtomicU64::new(0);
 static MERGED_PAGES: AtomicU64 = AtomicU64::new(0);
 static BROKEN: AtomicU64 = AtomicU64::new(0);
@@ -102,46 +103,68 @@ pub(super) unsafe fn try_map_run(s: &mut State, run: &[(usize, Option<u64>)]) ->
     if !enabled() || run.len() < 2 {
         return false;
     }
+    let big = run.len() * PAGE >= 0x40_0000;
+    macro_rules! note {
+        ($($a:tt)*) => {
+            if big && crate::virt::trace_n(&RUNN, 4000) {
+                crate::virt::trace_raw("try_map_run", &format!($($a)*));
+            }
+        };
+    }
     if BROKEN.load(Ordering::Relaxed) >= 8 || BROKEN_NS.load(Ordering::Relaxed) >= 20_000_000 {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| record(M, "XMemMapPhysicalPages", &format!("stopped merging contiguous runs: {} partial remaps froze threads for {:.1} ms; new maps stay per page",
             BROKEN.load(Ordering::Relaxed), BROKEN_NS.load(Ordering::Relaxed) as f64 / 1e6)));
+        note!("lo={:#x} pages={} -> skipped: breaker", run[0].0, run.len());
         return false;
     }
     let lo = run[0].0;
     let hi = lo + run.len() * PAGE;
-    let Some(&(sid, off)) = run[0].1.and_then(|p| s.pfns.get(&p)) else { return false };
-    let Some(base) = adopt(s, lo) else { return false };
+    let Some(&(sid, off)) = run[0].1.and_then(|p| s.pfns.get(&p)) else {
+        note!("lo={lo:#x} pages={} -> no pfn", run.len());
+        return false;
+    };
+    let Some(base) = adopt(s, lo) else {
+        note!("lo={lo:#x} pages={} -> adopt failed", run.len());
+        return false;
+    };
     let (rsize, protect) = (s.regions[&base].size, s.regions[&base].protect);
     if hi > base + rsize {
+        note!("lo={lo:#x} hi={hi:#x} pages={} region={base:#x}+{rsize:#x} -> outside region", run.len());
         return false;
     }
     {
         let r = runs();
         if r.fragmented.contains(&base) || lo & (PAGE - 1) != 0 || run_of(&r, lo).is_some() || run_of(&r, hi - PAGE).is_some() || r.runs.range(lo..hi).next().is_some() {
+            note!("lo={lo:#x} hi={hi:#x} pages={} -> fragmented/overlap", run.len());
             return false;
         }
     }
     if !ensure_split(s, base) {
+        note!("lo={lo:#x} pages={} -> split failed", run.len());
         return false;
     }
     for p in (lo..hi).step_by(PAGE) {
         if !unmap_view(s, p) || !to_placeholder(s, p) {
+            note!("lo={lo:#x} pages={} -> unmap/placeholder failed at {p:#x}", run.len());
             return false;
         }
     }
     if VirtualFree(lo as *mut c_void, hi - lo, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS) == 0 {
+        note!("lo={lo:#x} hi={hi:#x} pages={} -> coalesce failed err={}", run.len(), GetLastError());
         return false;
     }
     let h = s.sections[&sid].handle;
     let p = MapViewOfFile3(h, GetCurrentProcess(), lo as *mut c_void, off, hi - lo, MEM_REPLACE_PLACEHOLDER, protect, core::ptr::null_mut(), 0);
     if p as usize != lo {
+        note!("lo={lo:#x} hi={hi:#x} pages={} sid={sid} off={off:#x} -> MapViewOfFile3 {p:p} err={}", run.len(), GetLastError());
         if !p.is_null() {
             UnmapViewOfFile2(GetCurrentProcess(), p, MEM_PRESERVE_PLACEHOLDER);
         }
         split(lo, hi - lo);
         return false;
     }
+    note!("lo={lo:#x} hi={hi:#x} size={:#x} pages={} sid={sid} off={off:#x} -> view ok", hi - lo, run.len());
     for &(va, pfn) in run {
         s.views.insert(va, pfn.unwrap());
     }

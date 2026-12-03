@@ -6,6 +6,24 @@ use compat_common::record;
 
 const M: &str = "xmem";
 
+pub fn trace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOMBOX_XMEM_TRACE").map(|v| v.trim() == "1").unwrap_or(false))
+}
+
+pub fn trace_n(counter: &AtomicU64, limit: u64) -> bool {
+    trace() && counter.fetch_add(1, Ordering::Relaxed) < limit
+}
+
+pub fn trace_raw(func: &str, detail: &str) {
+    compat_common::record_raw(M, func, detail);
+}
+
+static VALLOC_N: AtomicU64 = AtomicU64::new(0);
+static PHYSALLOC_N: AtomicU64 = AtomicU64::new(0);
+static MAP_N: AtomicU64 = AtomicU64::new(0);
+static SCATTER_N: AtomicU64 = AtomicU64::new(0);
+
 pub const XMEM_LARGE_PAGES: u32 = 0x2000_0000;
 pub const XMEM_64K_PAGES: u32 = 0x2040_0000;
 pub const XMEM_PAGE: usize = 0x1_0000;
@@ -88,11 +106,20 @@ pub extern "system" fn XMemVirtualAlloc(
     let gran = page_granularity(alloc_type);
     let (base, len) = round_range(address as usize, size, gran);
     let wt = win_alloc_type(alloc_type);
+    let log = size >= 0x10_0000 && trace_n(&VALLOC_N, 600);
     if wt & MEM_COMMIT == 0 {
-        return virtual_alloc_inner(address, size, alloc_type, attributes, protect);
+        let p = virtual_alloc_inner(address, size, alloc_type, attributes, protect);
+        if log {
+            trace_raw("XMemVirtualAlloc", &format!("addr={address:p} size={size:#x} type={alloc_type:#x}->{wt:#x} attrs={attributes:#x} prot={protect:#x} gran={gran:#x} -> {p:p}"));
+        }
+        return p;
     }
     let range = if base == 0 { None } else { Some((base, base + len)) };
-    crate::title_acct::track_commit(range, || virtual_alloc_inner(address, size, alloc_type, attributes, protect) as usize) as *mut c_void
+    let p = crate::title_acct::track_commit(range, || virtual_alloc_inner(address, size, alloc_type, attributes, protect) as usize) as *mut c_void;
+    if log {
+        trace_raw("XMemVirtualAlloc", &format!("addr={address:p} size={size:#x} type={alloc_type:#x}->{wt:#x} attrs={attributes:#x} prot={protect:#x} gran={gran:#x} base={base:#x} len={len:#x} -> {p:p}"));
+    }
+    p
 }
 
 fn virtual_alloc_inner(address: *mut c_void, size: usize, alloc_type: u32, attributes: u64, protect: u32) -> *mut c_void {
@@ -281,6 +308,9 @@ pub unsafe extern "system" fn XMemAllocatePhysicalPages(flags: u64, num_pages: *
     match crate::phys::allocate(n) {
         Some(v) => {
             core::ptr::copy_nonoverlapping(v.as_ptr(), page_array, v.len());
+            if n >= 64 && trace_n(&PHYSALLOC_N, 600) {
+                trace_raw("XMemAllocatePhysicalPages", &format!("flags={flags:#x} pages={n} -> first={:#x} last={:#x} bytes={:#x}", v.first().copied().unwrap_or(0), v.last().copied().unwrap_or(0), n * XMEM_PAGE));
+            }
             1
         }
         None => {
@@ -331,7 +361,16 @@ pub unsafe extern "system" fn XMemMapPhysicalPages(va: *mut c_void, num_pages: u
     let pages: Vec<(usize, Option<u64>)> = (0..num_pages)
         .map(|i| (base + i * XMEM_PAGE, if page_array.is_null() { None } else { Some(*page_array.add(i)).filter(|&p| p != 0) }))
         .collect();
+    let log = (num_pages >= 64 || num_pages * XMEM_PAGE >= 0x40_0000) && trace_n(&MAP_N, 3000);
+    if log {
+        let first = pages.first().and_then(|p| p.1).unwrap_or(0);
+        let last = pages.last().and_then(|p| p.1).unwrap_or(0);
+        trace_raw("XMemMapPhysicalPages", &format!("va={va:p} base={base:#x} pages={num_pages} first={first:#x} last={last:#x} bytes={:#x}", num_pages * XMEM_PAGE));
+    }
     if crate::phys::map(&pages) {
+        if log {
+            trace_raw("XMemMapPhysicalPages", &format!("va={va:p} pages={num_pages} -> ok"));
+        }
         va
     } else {
         let err = GetLastError();
@@ -350,7 +389,18 @@ pub unsafe extern "system" fn XMemMapPhysicalPagesScatter(addresses: *mut *mut c
     let pages: Vec<(usize, Option<u64>)> = (0..num_pages)
         .map(|i| (*addresses.add(i) as usize, if page_array.is_null() { None } else { Some(*page_array.add(i)).filter(|&p| p != 0) }))
         .collect();
+    let log = num_pages >= 64 && trace_n(&SCATTER_N, 200);
+    if log {
+        let first = pages.first().map(|p| p.0).unwrap_or(0);
+        let last = pages.last().map(|p| p.0).unwrap_or(0);
+        let p0 = pages.first().and_then(|p| p.1).unwrap_or(0);
+        let p1 = pages.last().and_then(|p| p.1).unwrap_or(0);
+        trace_raw("XMemMapPhysicalPagesScatter", &format!("addrs={first:#x}..{last:#x} pages={num_pages} first={p0:#x} last={p1:#x}"));
+    }
     if crate::phys::map(&pages) {
+        if log {
+            trace_raw("XMemMapPhysicalPagesScatter", &format!("pages={num_pages} -> ok"));
+        }
         1
     } else {
         0
