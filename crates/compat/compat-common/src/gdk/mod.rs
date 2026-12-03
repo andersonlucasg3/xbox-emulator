@@ -23,6 +23,7 @@ pub mod social;
 pub mod webauth;
 pub mod win;
 pub mod package;
+pub mod platform_device;
 pub mod save;
 pub mod store;
 pub mod streaming;
@@ -264,7 +265,12 @@ pub unsafe extern "system" fn query_api_impl(clsid: *const Guid, iid: *const Gui
     }
     match real_query() {
         Some(f) => {
+            static REAL_N: AtomicUsize = AtomicUsize::new(0);
+            let n = REAL_N.fetch_add(1, Ordering::Relaxed);
             let hr = f(clsid, iid, out);
+            if n < 8 {
+                log("QueryApiImpl", &format!("real runtime #{} {} {} -> hr={hr:#010x} ppv={:#x}", n + 1, c.text(), i.text(), *out as usize));
+            }
             if first_time(c, i) {
                 log("QueryApiImpl", &format!("{} {} -> real runtime hr={hr:#010x}", c.text(), i.text()));
             }
@@ -453,6 +459,8 @@ pub static EARLY_INIT: extern "C" fn() = early_init;
 pub static EARLY_INIT_OPT_OUT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 extern "C" fn early_init() {
+    let _ = std::panic::catch_unwind(|| crate::clzero::install());
+    let _ = std::panic::catch_unwind(|| crate::first_break::install());
     let _ = std::panic::catch_unwind(|| {
         if !EARLY_INIT_OPT_OUT.load(std::sync::atomic::Ordering::SeqCst) && setting("gdk_early").as_deref() != Some("0") {
             install();
@@ -485,6 +493,7 @@ pub fn install() {
         let t = title();
         let n = registry().len();
         let report = hook::install();
+        platform_device::install();
         crate::record_raw("gdk", "install", &format!(
             "emulated GDK runtime: {n} interfaces, title key '{}' identity '{}' titleId {:?}; {report}",
             t.key, t.identity, t.title_id.map(|x| format!("{x:08X}"))));
