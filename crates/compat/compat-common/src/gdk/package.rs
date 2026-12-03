@@ -10,6 +10,7 @@ pub const CLSID: Guid = Guid::parse("af406016-e850-4aa8-a88d-2f3dcb9dac7e");
 pub const IID_V1: Guid = Guid::parse("be3f3e9f-c4b3-424d-9a95-d1af060559a5");
 pub const IID_V2: Guid = Guid::parse("f92d8712-2b27-4d8a-bf01-11a6f8e3eb42");
 pub const IID_3720: Guid = Guid::parse("3720de07-e8e4-44a3-ad32-b359e8adbe55");
+pub const IID_V4: Guid = Guid::parse("0b9d556e-ab70-43f4-baa0-9999ac4cb040");
 
 #[derive(Default, Debug, Clone, PartialEq)]
 pub struct ChunkInfo {
@@ -370,6 +371,22 @@ unsafe extern "system" fn change_order(_t: This, id: *const u8, n: u32, sel: *co
     }
 }
 
+unsafe extern "system" fn install_chunks(_t: This, id: *const u8, n: u32, sel: *const Selector) -> i32 {
+    if let Err(e) = known_package(id) {
+        return e;
+    }
+    if n == 0 {
+        return E_INVALIDARG;
+    }
+    match resolve(n, sel) {
+        Ok(c) => {
+            log("XPackageInstallChunks", &format!("{n} selectors -> chunks {c:?} already installed"));
+            S_OK
+        }
+        Err(e) => e,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe extern "system" fn install_chunks_async(_t: This, id: *const u8, n: u32, sel: *const Selector, _ms: u32, _suppress: bool, block: *mut c_void) -> i32 {
     if let Err(e) = known_package(id) {
@@ -391,6 +408,11 @@ unsafe extern "system" fn install_chunks_result(_t: This, block: *mut c_void, ou
         return E_INVALIDARG;
     }
     xasync::value(block, OP_INSTALL, out)
+}
+
+unsafe extern "system" fn uninstall_chunks(_t: This, _id: *const u8, _n: u32, _sel: *const c_void) -> i32 {
+    log("XPackageUninstallChunks", "accepted");
+    S_OK
 }
 
 unsafe extern "system" fn enumerate_packages(_t: This, kind: u32, scope: u32, ctx: *mut c_void, cb: Option<PackageCb>) -> i32 {
@@ -642,6 +664,26 @@ pub fn interfaces() -> Vec<Iface> {
     ]);
     let mut v3 = Vec::new();
     base(&mut v3);
+    let mut v4 = Vec::new();
+    base(&mut v4);
+    v4.extend([
+        (12, find_chunk_availability as usize),
+        (13, enumerate_chunks as usize),
+        (14, change_order as usize),
+        (15, install_chunks as usize),
+        (16, install_chunks_async as usize),
+        (17, install_chunks_result as usize),
+        (18, estimate_download_size as usize),
+        (19, uninstall_chunks as usize),
+        (22, unregister_installed as usize),
+        (24, mount_path_size as usize),
+        (25, get_mount_path as usize),
+        (26, close_mount as usize),
+        (30, get_write_stats as usize),
+        (33, enumerate_features as usize),
+        (39, enumerate_packages as usize),
+        (40, register_installed as usize),
+    ]);
     let mut v2 = Vec::new();
     base(&mut v2);
     v2.extend([
@@ -659,6 +701,7 @@ pub fn interfaces() -> Vec<Iface> {
         Iface { clsid: CLSID, iid: IID_V1, name: "XPackage(be3f3e9f)", slots: v1 },
         Iface { clsid: CLSID, iid: IID_V2, name: "XPackage(f92d8712)", slots: v2 },
         Iface { clsid: CLSID, iid: IID_3720, name: "XPackage(3720de07)", slots: v3 },
+        Iface { clsid: CLSID, iid: IID_V4, name: "XPackage(0b9d556e)", slots: v4 },
     ]
 }
 
