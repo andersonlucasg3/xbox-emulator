@@ -47,6 +47,7 @@ extern "system" {
     fn SetThreadContext(h: HANDLE, ctx: *const u8) -> i32;
     fn CloseHandle(h: HANDLE) -> i32;
     fn GetLastError() -> u32;
+    fn Sleep(ms: u32);
 }
 
 #[repr(C, align(16))]
@@ -58,24 +59,57 @@ const DBG_EXCEPTION_NOT_HANDLED: u32 = 0x8001_0001;
 
 fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() }
 
+struct ExeBp { rva: u64, addr: u64, orig: u8, planted: bool, replant: bool, hits: u64 }
+
+fn parse_rva(s: &str) -> Option<u64> {
+    let t = s.trim();
+    if t.is_empty() { return None; }
+    let t = t.trim_start_matches("0x").trim_start_matches("0X");
+    u64::from_str_radix(t, 16).ok()
+}
+
+fn exebp_add_rva(v: &mut Vec<u64>, s: &str) {
+    let Some(rva) = parse_rva(s) else { return; };
+    if rva == 0 || v.contains(&rva) { return; }
+    if v.len() >= 8 { eprintln!("[trace] more than 8 --exebp/--exebplist addresses; ignoring 0x{rva:x}"); return; }
+    v.push(rva);
+}
+
+fn unplant_all(hproc: HANDLE, bps: &mut [ExeBp]) {
+    for bp in bps.iter_mut() {
+        if bp.planted {
+            let ob = [bp.orig];
+            let mut wr = 0usize;
+            unsafe { WriteProcessMemory(hproc, bp.addr as *mut c_void, ob.as_ptr(), 1, &mut wr); }
+        }
+        bp.planted = false;
+        bp.replant = false;
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let exe = &args[1];
     let exe_name = exe.rsplit(['\\','/']).next().unwrap().to_string();
-    // Optional: --exebp <rva_hex> plants a breakpoint at exe_base+rva, dumps
-    // registers on hit, and terminates. Used to bisect engine init.
-    let mut exebp_rva: u64 = 0;
+    // Optional: --exebp <rva_hex> (repeatable, up to 8) or --exebplist <rva,...>
+    // plants breakpoints at exe_base+rva. Alone it dumps registers on hit and
+    // terminates; with --trace each hit logs and continues.
+    let mut exebp_rvas: Vec<u64> = Vec::new();
     let mut trace_mode = false; // --trace: exebp logs regs+caller and CONTINUES (log-and-continue)
-    let mut trace_limit: u64 = 40;
+    let mut trace_limit: u64 = std::env::var("MDBG_TRACE_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(300);
     let mut rest: Vec<String> = Vec::new();
     let mut it = args[2..].iter();
     while let Some(a) = it.next() {
         if a == "--exebp" {
-            if let Some(v) = it.next() { exebp_rva = u64::from_str_radix(v.trim_start_matches("0x"), 16).unwrap_or(0); }
+            if let Some(v) = it.next() { exebp_add_rva(&mut exebp_rvas, v); }
+        } else if a == "--exebplist" {
+            if let Some(v) = it.next() {
+                for part in v.split([',', ';', ' ']) { exebp_add_rva(&mut exebp_rvas, part); }
+            }
         } else if a == "--trace" {
             trace_mode = true;
         } else if a == "--tracelimit" {
-            if let Some(v) = it.next() { trace_limit = v.parse().unwrap_or(40); }
+            if let Some(v) = it.next() { trace_limit = v.parse().unwrap_or(trace_limit); }
         } else { rest.push(a.clone()); }
     }
     let extra: String = rest.iter().map(|a| match a.split_once('=') {
@@ -105,9 +139,26 @@ fn main() {
     let limit = std::time::Duration::from_secs(std::env::var("MDBG_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(70));
     let break_stop = std::env::var("MDBG_STOP_ON_BREAK").ok().as_deref() == Some("1");
     let mask_debug = std::env::var("MDBG_MASK_DEBUG").ok().as_deref() == Some("1");
+    let dump_crash_on = std::env::var("MDBG_DUMP_CRASH").ok().as_deref() == Some("1");
+    let fav_on = std::env::var("MDBG_FIRST_AV").ok().as_deref() == Some("1");
+    let av_reg = std::env::var("MDBG_AV_REG").ok().as_deref() == Some("1");
+    let hit_sleep_ms = std::env::var("MDBG_HIT_SLEEP_MS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let hit_rsleep_ms = std::env::var("MDBG_HIT_RSLEEP_MS").ok().and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let hit_mgr = std::env::var("MDBG_HIT_MGR").ok().as_deref() == Some("1");
+    let watch_b = std::env::var("MDBG_WATCH_B").ok().as_deref() == Some("1");
+    let watch_b_at = std::env::var("MDBG_WATCH_B_AT_RVA").ok().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()).unwrap_or(0);
+    let blob_dump_on = std::env::var("MDBG_BLOB_DUMP").ok().as_deref() == Some("1");
+    let blob_out = std::env::var("MDBG_BLOB_OUT").ok();
+    let dump_instance_on = std::env::var("MDBG_DUMP_INSTANCE").ok().as_deref() == Some("1");
+    let hit_name = std::env::var("MDBG_HIT_NAME").ok().as_deref() == Some("1");
+    let hit_key = std::env::var("MDBG_HIT_KEY").ok().as_deref() == Some("1");
+    let hit_dump = std::env::var("MDBG_HIT_DUMP").ok().as_deref() == Some("1");
+    let plan_dump_on = std::env::var("MDBG_PLAN_DUMP").ok().as_deref() == Some("1");
+    let mut fav_count = 0u32;
     let mut ods_seen = false;
     let mut exc_count = 0u32;
     let mut gate = ExcGate::default();
+    gate.cap = std::env::var("MDBG_EXC_CAP").ok().and_then(|v| v.parse().ok()).unwrap_or(EXC_STRIKE_CAP);
     let mut av_captured = false;
     let exit_code;
     let mut exe_base = 0u64;
@@ -145,10 +196,11 @@ fn main() {
     let mut xgr_base = 0u64;
     let mut probe_addr = 0u64;
     let mut probe_orig = 0u8;
-    let mut exebp_addr = 0u64;
-    let mut exebp_orig = 0u8;
-    let mut exebp_replant_pending = false;
+    let mut bps: Vec<ExeBp> = Vec::new();
     let mut exebp_hits: u64 = 0;
+    let mut rsleep_until: Option<std::time::Instant> = None;
+    let mut rsleep_snapshot = String::new();
+    let mut rsleep_fired = false;
 
     // MDBG_HANGDUMP=<secs>: once, that long after launch, print a stack scan of every thread
     // (for diagnosing stalls: which threads are blocked where).
@@ -172,8 +224,25 @@ fn main() {
             exit_code = None;
             break;
         }
+        if let Some(until) = rsleep_until {
+            let done = std::time::Instant::now() >= until;
+            if hit_mgr && exe_base != 0 {
+                let lines = hit_mgr_lines(hproc, exe_base);
+                let text = lines.join("\n");
+                if done {
+                    eprintln!("[RSLEEP] table after sleep");
+                    for l in &lines { eprintln!("{l}"); }
+                } else if !text.is_empty() && text != rsleep_snapshot {
+                    eprintln!("[RSLEEP] table during sleep");
+                    for l in &lines { eprintln!("{l}"); }
+                    rsleep_snapshot = text;
+                }
+            }
+            if done { rsleep_until = None; }
+        }
+        let wait_ms = if rsleep_until.is_some() { 50 } else { 1000 };
         let mut evt: DEBUG_EVENT = unsafe { std::mem::zeroed() };
-        if unsafe { WaitForDebugEventEx(&mut evt, 1000) } == 0 { continue; }
+        if unsafe { WaitForDebugEventEx(&mut evt, wait_ms) } == 0 { continue; }
         let mut status = DBG_CONTINUE;
         match evt.code {
             2 | 3 => { tids.insert(evt.tid); }
@@ -197,15 +266,15 @@ fn main() {
                     sink_planted = ok != 0 && wr == 1;
                     eprintln!("[trace] exit-sink RtlExitUserProcess @0x{:x} breakpoint planted={}", sink_addr, sink_planted);
                 }
-                if exebp_rva != 0 {
-                    exebp_addr = base + exebp_rva;
+                for rva in &exebp_rvas {
+                    let addr = base + rva;
                     let mut orig = [0u8; 1]; let mut got = 0usize;
-                    unsafe { ReadProcessMemory(hproc, exebp_addr as *const c_void, orig.as_mut_ptr(), 1, &mut got); }
-                    exebp_orig = orig[0];
+                    unsafe { ReadProcessMemory(hproc, addr as *const c_void, orig.as_mut_ptr(), 1, &mut got); }
                     let cc = [0xCCu8]; let mut wr = 0usize;
-                    let ok = unsafe { WriteProcessMemory(hproc, exebp_addr as *mut c_void, cc.as_ptr(), 1, &mut wr) };
-                    eprintln!("[trace] EXE breakpoint @ rva 0x{:x} (0x{:x}) planted={}", exebp_rva, exebp_addr, ok != 0 && wr == 1);
-                    let _ = exebp_orig;
+                    let ok = unsafe { WriteProcessMemory(hproc, addr as *mut c_void, cc.as_ptr(), 1, &mut wr) };
+                    let planted = ok != 0 && wr == 1;
+                    eprintln!("[trace] EXE breakpoint @ rva 0x{:x} (0x{:x}) planted={}", rva, addr, planted);
+                    bps.push(ExeBp { rva: *rva, addr, orig: orig[0], planted, replant: false, hits: 0 });
                 }
                 if tracefile && cfw_addr != 0 {
                     let mut orig = [0u8; 1]; let mut got = 0usize;
@@ -273,37 +342,81 @@ fn main() {
                     cfw_replant_pending = true;
                     status = DBG_CONTINUE;
                 } else if ecode == 0x80000004 {
-                    // single-step after a hit: re-plant the breakpoint(s)
-                    if cfw_replant_pending {
+                    if watch_b && bwatch_data_bp(hproc, evt.tid, exe_base, &modules) {
+                        status = DBG_CONTINUE;
+                    } else if cfw_replant_pending {
                         let cc = [0xCCu8]; let mut wr = 0usize;
                         unsafe { WriteProcessMemory(hproc, cfw_addr as *mut c_void, cc.as_ptr(), 1, &mut wr); }
                         cfw_replant_pending = false;
                     }
-                    if exebp_replant_pending {
+                    for bp in bps.iter_mut().filter(|b| b.replant) {
                         let cc = [0xCCu8]; let mut wr = 0usize;
-                        unsafe { WriteProcessMemory(hproc, exebp_addr as *mut c_void, cc.as_ptr(), 1, &mut wr); }
-                        exebp_replant_pending = false;
+                        unsafe { WriteProcessMemory(hproc, bp.addr as *mut c_void, cc.as_ptr(), 1, &mut wr); }
+                        bp.replant = false;
                     }
                     status = DBG_CONTINUE;
-                } else if ecode == 0x80000003 && exebp_addr != 0 && addr == exebp_addr {
+                } else if ecode == 0x80000003 && bps.iter().any(|b| b.addr == addr) {
+                    let idx = bps.iter().position(|b| b.addr == addr).unwrap();
+                    bps[idx].hits += 1;
                     exebp_hits += 1;
+                    let rva = bps[idx].rva;
+                    let bp_n = bps[idx].hits;
+                    let bp_addr = bps[idx].addr;
+                    let bp_orig = bps[idx].orig;
+                    let detail = bp_n <= 40;
                     if trace_mode {
                         // Log-and-continue: compact one-liner with caller + key regs, then
                         // restore the original byte, step over it, and re-plant on the
-                        // single-step (via exebp_replant_pending + cfw_handle's trap dance).
-                        trace_hit(hproc, evt.tid, exe_base, exebp_hits);
-                        cfw_handle(hproc, evt.tid, exebp_addr, exebp_orig, nt_mode);
-                        exebp_replant_pending = true;
+                        // single-step (via the per-breakpoint replant flags).
+                        let ctx = hit_report(hproc, evt.tid, rva, exebp_hits, bp_n, &start, &modules, hit_name, hit_key, hit_dump);
+                        if detail {
+                            hit_probe(hproc, evt.tid, rva, ctx.as_ref(), exe_base, dump_instance_on, blob_dump_on, blob_out.as_deref(), hit_mgr);
+                        }
+                        if plan_dump_on && rva == 0x0f9fe30 {
+                            if let Some(c) = ctx.as_ref() { dump_plan(hproc, c); }
+                        }
+                        if watch_b && watch_b_at != 0 && rva == watch_b_at {
+                            arm_b_watch(hproc, evt.tid, exe_base);
+                        }
+                        let mut rsleep_ok = false;
+                        if hit_rsleep_ms != 0 && !rsleep_fired && rva == 0x5e50f40 {
+                            rsleep_ok = remote_sleep(hproc, evt.tid, bp_addr, bp_orig, hit_rsleep_ms, &modules);
+                            if rsleep_ok {
+                                rsleep_fired = true;
+                                rsleep_snapshot = hit_mgr_lines(hproc, exe_base).join("\n");
+                                rsleep_until = Some(std::time::Instant::now() + std::time::Duration::from_millis(hit_rsleep_ms as u64));
+                            }
+                        }
+                        if !rsleep_ok {
+                            if hit_sleep_ms != 0 && exebp_hits <= 4 {
+                                eprintln!("[HITSLEEP] ms={} hit={}", hit_sleep_ms, exebp_hits);
+                                unsafe { Sleep(hit_sleep_ms); }
+                                if hit_mgr && rva == 0x5e50f40 && detail {
+                                    dump_hit_mgr(hproc, exe_base);
+                                }
+                            }
+                            step_over_bp(hproc, evt.tid, bp_addr, bp_orig);
+                            bps[idx].replant = true;
+                        }
                         if exebp_hits >= trace_limit {
-                            eprintln!("[EXEBP] trace limit {trace_limit} reached, terminating");
-                            unsafe { TerminateProcess(hproc, 1); }
+                            unplant_all(hproc, &mut bps);
+                            eprintln!("[EXEBP] hit limit {trace_limit} reached; breakpoints removed, debuggee continues");
                         }
                         status = DBG_CONTINUE;
                     } else {
-                        eprintln!("[EXEBP] hit rva 0x{:x}", exebp_rva);
+                        eprintln!("[EXEBP] hit rva 0x{:x}", rva);
                         capture_regs(hproc, evt.tid);
+                        if blob_dump_on && rva == 0x247b6c0 {
+                            dump_blob(hproc, evt.tid, blob_out.as_deref());
+                        }
+                        if dump_instance_on && (rva == 0x247c8c0 || rva == 0x247b5f2) {
+                            dump_instance(hproc, evt.tid);
+                        }
                         eprintln!("[EXEBP] EXE-frame stack:");
                         capture_exit(hproc, evt.tid, exe_base, exe_size, &modules);
+                        if watch_b && watch_b_at != 0 && rva == watch_b_at {
+                            arm_b_watch(hproc, evt.tid, exe_base);
+                        }
                         unsafe { TerminateProcess(hproc, 1); }
                         status = DBG_CONTINUE;
                     }
@@ -325,6 +438,7 @@ fn main() {
                     eprintln!("[BRK] site={} tid={} t_ms={}{}", site, evt.tid, start.elapsed().as_millis(), if loader { " loader=1" } else { "" });
                     if break_stop && !loader {
                         capture_regs(hproc, evt.tid);
+                        dump_call_target(hproc, evt.tid, &modules);
                         eprintln!("[BRK] stack scan at break:");
                         capture_exit(hproc, evt.tid, exe_base, exe_size, &modules);
                         eprintln!("[BRK] MDBG_STOP_ON_BREAK=1: terminating debuggee at this break");
@@ -355,6 +469,10 @@ fn main() {
                     status = DBG_CONTINUE;
                 } else {
                     exc_count += 1;
+                    if fav_on && first != 0 && ecode == 0xC0000005 && fav_count < 12 {
+                        fav_count += 1;
+                        dump_first_av(hproc, evt.tid, addr, fav_count, exe_base, &modules, av_reg);
+                    }
                     let m = module_site(addr, &modules);
                     let nparams = rd_u32(&evt.u, 24) as usize;
                     let info = |k: usize| if k < nparams.min(15) { rd_u64(&evt.u, 32 + 8 * k) } else { 0 };
@@ -370,8 +488,8 @@ fn main() {
                         if let Some(c) = &caller { extra.push_str(&format!(" caller={c}")); }
                         if let Some(t) = &thrower { extra.push_str(&format!(" thrower_image={t}")); }
                         if let Some(t) = &ty { extra.push_str(&format!(" type={t}")); }
-                        eprintln!("[EXC] code=0x{:08X} addr=0x{:x} ({}) firstChance={} {}{} n={} t_ms={}",
-                            ecode, addr, m, first, exc_name(ecode), extra, v.nth, start.elapsed().as_millis());
+                        eprintln!("[EXC] code=0x{:08X} addr=0x{:x} ({}) firstChance={} {}{} n={} t_ms={} tid={}",
+                            ecode, addr, m, first, exc_name(ecode), extra, v.nth, start.elapsed().as_millis(), evt.tid);
                     } else if v.nth == SITE_LOG_N + 1 {
                         eprintln!("[EXC] code=0x{:08X} site={} type={} repeats; further ones go to the summary only", ecode, site, ty.as_deref().unwrap_or("-"));
                     }
@@ -405,6 +523,9 @@ fn main() {
                         }
                         eprintln!("[EXC] C++ exception stack scan (BvhBuilder/EXE first 3 each):");
                         exc_stack_frames(hproc, evt.tid, &modules, &exe_name);
+                    }
+                    if first == 0 && dump_crash_on {
+                        dump_crash(hproc, evt.tid, exe_base, ecode, addr, &modules);
                     }
                     if ecode == 0xC0000005 && !av_captured {
                         av_captured = true;
@@ -450,12 +571,18 @@ fn informational(code: u32) -> bool {
     code >> 30 == 1 || code & 0x2000_0000 != 0 || code < 0x1_0000
 }
 
-#[derive(Default)]
 struct ExcGate {
+    cap: u32,
     strikes: u32,
     second: u32,
     rips: BTreeMap<(u32, u64), u32>,
     sites: BTreeMap<(u32, String, String), (u32, u32)>,
+}
+
+impl Default for ExcGate {
+    fn default() -> Self {
+        Self { cap: EXC_STRIKE_CAP, strikes: 0, second: 0, rips: BTreeMap::new(), sites: BTreeMap::new() }
+    }
 }
 
 #[derive(Debug, PartialEq)]
@@ -478,14 +605,14 @@ impl ExcGate {
             *r > 1
         };
         if strike { self.strikes += 1; }
-        ExcVerdict { log: nth <= SITE_LOG_N || !first_chance, nth, strike, terminate: strike && self.strikes > EXC_STRIKE_CAP }
+        ExcVerdict { log: nth <= SITE_LOG_N || !first_chance, nth, strike, terminate: strike && self.strikes > self.cap }
     }
 
     fn summary(&self) -> Vec<String> {
         let mut v: Vec<_> = self.sites.iter().collect();
         v.sort_by(|a, b| b.1 .0.cmp(&a.1 .0));
         let total: u32 = v.iter().map(|x| x.1 .0).sum();
-        let mut out = vec![format!("[EXC] summary: {} exceptions at {} sites, {} unhandled, {} strikes (cap {})", total, v.len(), self.second, self.strikes, EXC_STRIKE_CAP)];
+        let mut out = vec![format!("[EXC] summary: {} exceptions at {} sites, {} unhandled, {} strikes (cap {})", total, v.len(), self.second, self.strikes, self.cap)];
         for ((code, site, ty), (n, sec)) in v {
             out.push(format!("[EXC]   n={:<5} code=0x{:08X} {} site={} type={}{}", n, code, exc_name(*code), site, if ty.is_empty() { "-" } else { ty }, if *sec > 0 { format!(" unhandled={sec}") } else { String::new() }));
         }
@@ -606,6 +733,25 @@ fn cfw_handle(hproc: HANDLE, tid: u32, cfw_addr: u64, cfw_orig: u8, nt_mode: boo
     unsafe { SetThreadContext(hthread, ctx.0.as_ptr()); CloseHandle(hthread); }
 }
 
+fn step_over_bp(hproc: HANDLE, tid: u32, bp_addr: u64, bp_orig: u8) {
+    let hthread = unsafe { OpenThread(0x58, 0, tid) };
+    if hthread == 0 { return; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        unsafe { CloseHandle(hthread); }
+        return;
+    }
+    let ob = [bp_orig];
+    let mut wr = 0usize;
+    unsafe { WriteProcessMemory(hproc, bp_addr as *mut c_void, ob.as_ptr(), 1, &mut wr); }
+    let rip = rd_u64(&ctx.0, 0xF8).wrapping_sub(1);
+    wr_u64(&mut ctx.0, 0xF8, rip);
+    let eflags = (rd_u64(&ctx.0, 0x44) as u32) | 0x100;
+    wr_u32(&mut ctx.0, 0x44, eflags);
+    unsafe { SetThreadContext(hthread, ctx.0.as_ptr()); CloseHandle(hthread); }
+}
+
 fn capture_regs(hproc: HANDLE, tid: u32) {
     let hthread = unsafe { OpenThread(0x48, 0, tid) };
     if hthread == 0 { eprintln!("[EXEBP] OpenThread failed"); return; }
@@ -700,6 +846,460 @@ fn capture_regs(hproc: HANDLE, tid: u32) {
     unsafe { CloseHandle(hthread); }
 }
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct Mbi {
+    base: usize,
+    alloc_base: usize,
+    alloc_protect: u32,
+    partition: u16,
+    pad0: u16,
+    size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+    pad1: u32,
+}
+
+fn image_site(hproc: HANDLE, v: u64, modules: &BTreeMap<u64, String>) -> Option<String> {
+    if v < 0x10000 {
+        return None;
+    }
+    let mut m = Mbi::default();
+    if unsafe { VirtualQueryEx(hproc, v as *const c_void, &mut m, std::mem::size_of::<Mbi>()) } == 0 || m.kind != 0x100_0000 {
+        return None;
+    }
+    modules.range(..=v).next_back().filter(|(b, _)| v - **b < 0x800_0000).map(|(b, n)| format!("{} +0x{:x}", n, v - b))
+}
+
+fn dump_crash(hproc: HANDLE, tid: u32, exe_base: u64, code: u32, addr: u64, modules: &BTreeMap<u64, String>) {
+    let hthread = unsafe { OpenThread(0x48, 0, tid) };
+    if hthread == 0 { eprintln!("[CRASH] OpenThread failed"); return; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        eprintln!("[CRASH] GetThreadContext failed"); unsafe { CloseHandle(hthread); } return;
+    }
+    unsafe { CloseHandle(hthread); }
+    let g = |o: usize| rd_u64(&ctx.0, o);
+    eprintln!("[CRASH] unhandled code=0x{code:08X} addr=0x{addr:x} ({}), registers:", module_site(addr, modules));
+    eprintln!("[CRASH] rax=0x{:x} rbx=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} rbp=0x{:x} rsp=0x{:x} rip=0x{:x}",
+        g(0x78), g(0x90), g(0x80), g(0x88), g(0xA8), g(0xB0), g(0xA0), g(0x98), g(0xF8));
+    eprintln!("[CRASH] r8=0x{:x} r9=0x{:x} r10=0x{:x} r11=0x{:x} r12=0x{:x} r13=0x{:x} r14=0x{:x} r15=0x{:x}",
+        g(0xB8), g(0xC0), g(0xC8), g(0xD0), g(0xD8), g(0xE0), g(0xE8), g(0xF0));
+    let regs: [(&str, u64); 16] = [
+        ("rax", g(0x78)), ("rbx", g(0x90)), ("rcx", g(0x80)), ("rdx", g(0x88)),
+        ("rsi", g(0xA8)), ("rdi", g(0xB0)), ("rbp", g(0xA0)), ("rsp", g(0x98)),
+        ("r8", g(0xB8)), ("r9", g(0xC0)), ("r10", g(0xC8)), ("r11", g(0xD0)),
+        ("r12", g(0xD8)), ("r13", g(0xE0)), ("r14", g(0xE8)), ("r15", g(0xF0)),
+    ];
+    for (name, v) in regs {
+        let mut hits = Vec::new();
+        for k in 0..4u64 {
+            match read_u64(hproc, v.wrapping_add(k * 8)) {
+                Some(q) => {
+                    let site = image_site(hproc, q, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+                    hits.push(format!("+0x{:x}=0x{:x}{site}", k * 8, q));
+                }
+                None => { hits.push(format!("+0x{:x}=<unreadable>", k * 8)); break; }
+            }
+        }
+        let own = image_site(hproc, v, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+        eprintln!("[CRASH] {name}=0x{v:x}{own}: {}", hits.join(" "));
+    }
+    let globals: [(&str, u64, bool); 4] = [
+        ("6CEE308", 0x6CEE308, false),
+        ("75DF030", 0x75DF030, false),
+        ("A9437AC", 0xA9437AC, true),
+        ("8759FF8", 0x8759FF8, false),
+    ];
+    for (name, rva, dword) in globals {
+        let a = exe_base.wrapping_add(rva);
+        if dword {
+            let mut b = [0u8; 4];
+            let mut got = 0usize;
+            let ok = unsafe { ReadProcessMemory(hproc, a as *const c_void, b.as_mut_ptr(), 4, &mut got) };
+            if ok != 0 && got == 4 {
+                eprintln!("[GLOB] {name} (dword) rva=0x{rva:x} va=0x{a:x} = 0x{:x}", rd_u32(&b, 0));
+            } else {
+                eprintln!("[GLOB] {name} (dword) rva=0x{rva:x} va=0x{a:x} = <unreadable>");
+            }
+        } else {
+            match read_u64(hproc, a) {
+                Some(q) => {
+                    let site = image_site(hproc, q, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+                    eprintln!("[GLOB] {name} rva=0x{rva:x} va=0x{a:x} = 0x{q:x}{site}");
+                }
+                None => eprintln!("[GLOB] {name} rva=0x{rva:x} va=0x{a:x} = <unreadable>"),
+            }
+        }
+    }
+}
+
+fn fav_u8(hproc: HANDLE, addr: u64) -> Option<u8> {
+    let mut b = [0u8; 1]; let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, b.as_mut_ptr(), 1, &mut got) };
+    if ok != 0 && got == 1 { Some(b[0]) } else { None }
+}
+
+fn fav_u16(hproc: HANDLE, addr: u64) -> Option<u16> {
+    let mut b = [0u8; 2]; let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, b.as_mut_ptr(), 2, &mut got) };
+    if ok != 0 && got == 2 { Some(u16::from_le_bytes(b)) } else { None }
+}
+
+fn fav_u32(hproc: HANDLE, addr: u64) -> Option<u32> {
+    let mut b = [0u8; 4]; let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, b.as_mut_ptr(), 4, &mut got) };
+    if ok != 0 && got == 4 { Some(u32::from_le_bytes(b)) } else { None }
+}
+
+fn fav_ctx(hproc: HANDLE, exe_base: u64, modules: &BTreeMap<u64, String>) {
+    let a = |rva: u64| exe_base.wrapping_add(rva);
+    let site = |v: u64| image_site(hproc, v, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+    let mut hb = [0u8; 4];
+    let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, a(0x6d30fe8) as *const c_void, hb.as_mut_ptr(), 4, &mut got) };
+    let handles = if ok != 0 && got == 4 { hb } else { [0xff; 4] };
+    eprintln!("[FAV/CTX] handle[4] @exe+0x6d30fe8 = {:02x} {:02x} {:02x} {:02x}", handles[0], handles[1], handles[2], handles[3]);
+    let gq = |rva: u64| read_u64(hproc, a(rva)).unwrap_or(0);
+    eprintln!("[FAV/CTX] exe+0x9dd6ef0=0x{:x}{} exe+0x9dc6e90=0x{:x}{} exe+0x9dd6f38=0x{:x}{}",
+        gq(0x9dd6ef0), site(gq(0x9dd6ef0)), gq(0x9dc6e90), site(gq(0x9dc6e90)), gq(0x9dd6f38), site(gq(0x9dd6f38)));
+    let w40 = fav_u16(hproc, a(0x9dd6f40)).unwrap_or(0);
+    let w42 = fav_u16(hproc, a(0x9dd6f42)).unwrap_or(0);
+    let b3d8 = fav_u8(hproc, a(0xa9583d8)).unwrap_or(0xff);
+    eprintln!("[FAV/CTX] struct src exe+0x9dd6f40=0x{:x} exe+0x9dd6f42=0x{:x} exe+0xa9583d8=0x{:x}", w40, w42, b3d8);
+    let mut ws = String::new();
+    for i in 0..6u64 {
+        ws.push_str(&format!(" [{}]=0x{:x}", i, fav_u16(hproc, a(0x9dd6f20 + i * 2)).unwrap_or(0)));
+    }
+    eprintln!("[FAV/CTX] exe+0x9dd6f20 words:{ws}");
+    let mgr = gq(0x9dd6ef0);
+    if mgr == 0 { return; }
+    let vt = read_u64(hproc, mgr).unwrap_or(0);
+    let arr68 = read_u64(hproc, mgr + 0xc68).unwrap_or(0);
+    let arr78 = read_u64(hproc, mgr + 0xc78).unwrap_or(0);
+    let arr80 = read_u64(hproc, mgr + 0xc80).unwrap_or(0);
+    let cnt = fav_u16(hproc, mgr + 0xcf8).unwrap_or(0);
+    eprintln!("[FAV/CTX] mgr=0x{mgr:x} vtable=0x{vt:x}{} A(c68)=0x{arr68:x}{} B(c78)=0x{arr78:x}{} C(c80)=0x{arr80:x}{} cnt(cf8)=0x{cnt:x}",
+        site(vt), site(arr68), site(arr78), site(arr80));
+    if arr80 != 0 {
+        let mut s = String::new();
+        for i in 0..cnt.min(8) as u64 {
+            s.push_str(&format!(" [{}]=0x{:x}", i, fav_u32(hproc, arr80 + i * 4).unwrap_or(0)));
+        }
+        eprintln!("[FAV/CTX] C keys (cnt {cnt}):{s}");
+    }
+    if arr68 != 0 {
+        let mut s = String::new();
+        for i in 0..8u64 {
+            s.push_str(&format!(" [{}]=0x{:x}", i, fav_u32(hproc, arr68 + i * 4).unwrap_or(0)));
+        }
+        eprintln!("[FAV/CTX] A(c68) first 8 dwords:{s}");
+    }
+    if arr78 != 0 {
+        let mut s = String::new();
+        for i in 0..8u64 {
+            let q = read_u64(hproc, arr78 + i * 8).unwrap_or(0);
+            s.push_str(&format!(" [{}]=0x{:x}{}", i, q, site(q)));
+        }
+        eprintln!("[FAV/CTX] B(c78) first 8 qwords:{s}");
+    }
+    if arr68 != 0 && arr78 != 0 {
+        for i in 0..4usize {
+            let h = handles[i] as u64;
+            let packed = fav_u32(hproc, arr68.wrapping_add(h * 4)).unwrap_or(0);
+            let idx = ((packed >> 15) & 0x1ff) as u64;
+            let obj = read_u64(hproc, arr78.wrapping_add(idx * 8)).unwrap_or(0);
+            eprintln!("[FAV/CTX] h[{i}]=0x{:x} A[h]=0x{:x} idx=0x{:x} B[idx]=0x{:x}{}", handles[i], packed, idx, obj, site(obj));
+        }
+    }
+}
+
+fn dump_first_av(hproc: HANDLE, tid: u32, addr: u64, n: u32, exe_base: u64, modules: &BTreeMap<u64, String>, av_reg: bool) {
+    let hthread = unsafe { OpenThread(0x48, 0, tid) };
+    if hthread == 0 { eprintln!("[FAV] OpenThread failed"); return; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        eprintln!("[FAV] GetThreadContext failed"); unsafe { CloseHandle(hthread); } return;
+    }
+    unsafe { CloseHandle(hthread); }
+    let g = |o: usize| rd_u64(&ctx.0, o);
+    let rip = g(0xF8);
+    eprintln!("[FAV] n={n} addr=0x{:x} ({}) tid={} rip=0x{:x} ({})", addr, module_site(addr, modules), tid, rip, module_site(rip, modules));
+    eprintln!("[FAV] rax=0x{:x} rbx=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} rbp=0x{:x} rsp=0x{:x}",
+        g(0x78), g(0x90), g(0x80), g(0x88), g(0xA8), g(0xB0), g(0xA0), g(0x98));
+    eprintln!("[FAV] r8=0x{:x} r9=0x{:x} r10=0x{:x} r11=0x{:x} r12=0x{:x} r13=0x{:x} r14=0x{:x} r15=0x{:x}",
+        g(0xB8), g(0xC0), g(0xC8), g(0xD0), g(0xD8), g(0xE0), g(0xE8), g(0xF0));
+    let rsp = g(0x98);
+    let mut st = String::new();
+    for k in 0..8u64 {
+        match read_u64(hproc, rsp.wrapping_add(k * 8)) {
+            Some(q) => {
+                let site = image_site(hproc, q, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+                st.push_str(&format!(" +0x{:x}=0x{:x}{site}", k * 8, q));
+            }
+            None => { st.push_str(&format!(" +0x{:x}=<unreadable>", k * 8)); break; }
+        }
+    }
+    eprintln!("[FAV] [rsp]=0x{rsp:x}:{st}");
+    let mut fr = String::new();
+    for k in 0..6u64 {
+        let a = rsp.wrapping_add(0x98 + k * 8);
+        match read_u64(hproc, a) {
+            Some(q) => {
+                let site = image_site(hproc, q, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+                fr.push_str(&format!(" +0x{:x}=0x{:x}{site}", 0x98 + k * 8, q));
+            }
+            None => { fr.push_str(&format!(" +0x{:x}=<unreadable>", 0x98 + k * 8)); break; }
+        }
+    }
+    eprintln!("[FAV] frame=0x{:x}:{fr}", rsp.wrapping_add(0x98));
+    let regs: [(&str, u64); 13] = [
+        ("rcx", g(0x80)), ("rdx", g(0x88)), ("rsi", g(0xA8)), ("rdi", g(0xB0)),
+        ("rax", g(0x78)), ("r8", g(0xB8)), ("r9", g(0xC0)), ("r10", g(0xC8)),
+        ("r11", g(0xD0)), ("r12", g(0xD8)), ("r13", g(0xE0)), ("r14", g(0xE8)),
+        ("r15", g(0xF0)),
+    ];
+    for (name, v) in regs {
+        let mut hits = Vec::new();
+        for k in 0..4u64 {
+            match read_u64(hproc, v.wrapping_add(k * 8)) {
+                Some(q) => {
+                    let site = image_site(hproc, q, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+                    hits.push(format!("+0x{:x}=0x{:x}{site}", k * 8, q));
+                }
+                None => { hits.push(format!("+0x{:x}=<unreadable>", k * 8)); break; }
+            }
+        }
+        let own = image_site(hproc, v, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+        eprintln!("[FAV] {name}=0x{v:x}{own}: {}", hits.join(" "));
+    }
+    if addr.wrapping_sub(exe_base) == 0xb5a5f8 {
+        fav_ctx(hproc, exe_base, modules);
+        if av_reg { av_reg_dump(hproc, tid, addr, exe_base, modules); }
+    }
+}
+
+fn av_ascii(hproc: HANDLE, addr: u64) -> Option<String> {
+    if addr < 0x10000 { return None; }
+    let mut b = [0u8; 64];
+    let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, b.as_mut_ptr(), 64, &mut got) };
+    if ok == 0 || got < 3 { return None; }
+    let z = b[..got].iter().position(|&c| c == 0).unwrap_or(got);
+    if z < 3 { return None; }
+    if b[..z].iter().all(|&c| (0x20..0x7f).contains(&c)) {
+        Some(String::from_utf8_lossy(&b[..z]).into_owned())
+    } else { None }
+}
+
+fn av_reg_dump(hproc: HANDLE, tid: u32, addr: u64, exe_base: u64, modules: &BTreeMap<u64, String>) {
+    let hthread = unsafe { OpenThread(0x48, 0, tid) };
+    if hthread == 0 { eprintln!("[AVREG] OpenThread failed"); return; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        eprintln!("[AVREG] GetThreadContext failed");
+        unsafe { CloseHandle(hthread); }
+        return;
+    }
+    unsafe { CloseHandle(hthread); }
+    let g = |o: usize| rd_u64(&ctx.0, o);
+    let site = |v: u64| image_site(hproc, v, modules).map(|s| format!(" [{s}]")).unwrap_or_default();
+    let gq = |a: u64| read_u64(hproc, a).unwrap_or(0);
+    let rip = g(0xF8);
+    let rsp = g(0x98);
+    let rax = g(0x78);
+    let rcx = g(0x80);
+    let rdx = g(0x88);
+    let rsi = g(0xA8);
+    let rdi = g(0xB0);
+    let r8 = g(0xB8);
+    let r9 = g(0xC0);
+    let r10 = g(0xC8);
+    let r11 = g(0xD0);
+    eprintln!("[AVREG] tid={tid} exc_addr=0x{addr:x} rip=0x{rip:x}{}", site(rip));
+    eprintln!("[AVREG] rax=0x{rax:x}{} rcx=0x{rcx:x} rdx=0x{rdx:x} r8=0x{r8:x} r9=0x{r9:x} r10=0x{r10:x} r11=0x{r11:x} rsi=0x{rsi:x} rdi=0x{rdi:x} rsp=0x{rsp:x}", site(rax));
+    let desc = rsi;
+    let mut dq = String::new();
+    for off in [0u64, 8, 0x10, 0x18] {
+        let v = gq(desc.wrapping_add(off));
+        dq.push_str(&format!(" +0x{off:x}=0x{v:x}{}", site(v)));
+    }
+    eprintln!("[AVREG] desc(rsi at fault)=0x{desc:x}:{dq}");
+    let mut rq = String::new();
+    for off in [0u64, 8, 0x10, 0x18] {
+        let v = gq(rcx.wrapping_add(off));
+        rq.push_str(&format!(" +0x{off:x}=0x{v:x}{}", site(v)));
+    }
+    eprintln!("[AVREG] raw rcx=0x{rcx:x}:{rq}");
+    let mut dbytes = [0u8; 0x20];
+    let mut got = 0usize;
+    unsafe { ReadProcessMemory(hproc, desc as *const c_void, dbytes.as_mut_ptr(), 0x20, &mut got); }
+    if got == 0x20 {
+        let all: Vec<String> = dbytes.iter().map(|b| format!("{b:02x}")).collect();
+        let tail: Vec<String> = dbytes[0x14..0x20].iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("[AVREG] desc bytes[0..0x20]={}", all.join(" "));
+        eprintln!("[AVREG] desc bytes[+0x14..0x20]={}", tail.join(" "));
+    } else {
+        eprintln!("[AVREG] desc bytes read got=0x{got:x}");
+    }
+    let mut rbytes = [0u8; 0x20];
+    let mut rgot = 0usize;
+    unsafe { ReadProcessMemory(hproc, rcx as *const c_void, rbytes.as_mut_ptr(), 0x20, &mut rgot); }
+    if rgot == 0x20 {
+        let tail: Vec<String> = rbytes[0x14..0x20].iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("[AVREG] raw rcx bytes[+0x14..0x20]={}", tail.join(" "));
+    }
+    let f38 = gq(exe_base.wrapping_add(0x9dd6f38));
+    let f40 = fav_u16(hproc, exe_base.wrapping_add(0x9dd6f40)).unwrap_or(0);
+    let f42 = fav_u16(hproc, exe_base.wrapping_add(0x9dd6f42)).unwrap_or(0);
+    let b3d8 = fav_u8(hproc, exe_base.wrapping_add(0xa9583d8)).unwrap_or(0);
+    eprintln!("[AVREG] desc src: exe+0x9dd6f38=0x{f38:x}{} exe+0x9dd6f40=0x{f40:x} exe+0x9dd6f42=0x{f42:x} exe+0xa9583d8=0x{b3d8:x}", site(f38));
+    let mgr = gq(exe_base.wrapping_add(0x9dd6ef0));
+    let mut a_ptr = 0u64;
+    let mut b_ptr = 0u64;
+    let mut c_ptr = 0u64;
+    let mut v_ptr = 0u64;
+    let mut hb = [0xffu8; 8];
+    let mut hgot = 0usize;
+    if mgr == 0 {
+        eprintln!("[AVREG] mgr=NULL (exe+0x9dd6ef0)");
+    } else {
+        a_ptr = gq(mgr.wrapping_add(0xc68));
+        b_ptr = gq(mgr.wrapping_add(0xc78));
+        c_ptr = gq(mgr.wrapping_add(0xc80));
+        v_ptr = gq(mgr.wrapping_add(0xd78));
+        let cnt = read_u32(hproc, mgr.wrapping_add(0xcf8)).unwrap_or(0xffff_ffff);
+        let cnt_lo = fav_u16(hproc, mgr.wrapping_add(0xcf8)).unwrap_or(0xffff);
+        let cnt_hi = fav_u16(hproc, mgr.wrapping_add(0xcfa)).unwrap_or(0xffff);
+        eprintln!("[AVREG] mgr=0x{mgr:x} raw[c68]=A=0x{a_ptr:x} raw[c78]=B=0x{b_ptr:x} raw[c80]=C=0x{c_ptr:x} raw[cf8 u32]=0x{cnt:x} (u16 lo=0x{cnt_lo:x} hi=0x{cnt_hi:x}) raw[d78]=V=0x{v_ptr:x}");
+        if a_ptr != 0 {
+            let mut s = String::new();
+            for i in 0..8u64 { s.push_str(&format!(" [{i}]=0x{:x}", read_u32(hproc, a_ptr.wrapping_add(i * 4)).unwrap_or(0))); }
+            eprintln!("[AVREG] A(desc)@0x{a_ptr:x} dwords:{s}");
+        } else { eprintln!("[AVREG] A(desc) ptr NULL"); }
+        if b_ptr != 0 {
+            let mut s = String::new();
+            for i in 0..8u64 {
+                let v = gq(b_ptr.wrapping_add(i * 8));
+                s.push_str(&format!(" [{i}]=0x{v:x}{}", site(v)));
+            }
+            eprintln!("[AVREG] B(obj)@0x{b_ptr:x} qwords:{s}");
+        } else { eprintln!("[AVREG] B(obj) ptr NULL"); }
+        if c_ptr != 0 {
+            let mut s = String::new();
+            for i in 0..8u64 { s.push_str(&format!(" [{i}]=0x{:x}", read_u32(hproc, c_ptr.wrapping_add(i * 4)).unwrap_or(0))); }
+            eprintln!("[AVREG] C(keys)@0x{c_ptr:x} dwords:{s}");
+        } else { eprintln!("[AVREG] C(keys) ptr NULL"); }
+        let mut cr = String::new();
+        for i in 0..8u64 { cr.push_str(&format!(" [{i}]=0x{:x}", gq(mgr.wrapping_add(0xc80 + i * 8)))); }
+        eprintln!("[AVREG] raw mgr+0xC80 8 qwords:{cr}");
+        if v_ptr != 0 {
+            let mut s = String::new();
+            for i in 0..8u64 {
+                let v = gq(v_ptr.wrapping_add(i * 8));
+                s.push_str(&format!(" [{i}]=0x{v:x}{}", site(v)));
+            }
+            eprintln!("[AVREG] V(vals)@0x{v_ptr:x} qwords:{s}");
+        } else { eprintln!("[AVREG] V(vals) ptr NULL"); }
+        let ent_ptr = gq(mgr.wrapping_add(0xc70));
+        let cnt2 = fav_u16(hproc, mgr.wrapping_add(0xcfa)).unwrap_or(0);
+        eprintln!("[AVREG] slot_entries @mgr+C70=0x{ent_ptr:x} count[CFA]=0x{cnt2:x}");
+        if ent_ptr != 0 {
+            for i in 0..(cnt2.min(8) as u64) {
+                let e = ent_ptr.wrapping_add(i * 0x18);
+                let q0 = gq(e); let q1 = gq(e + 8); let q2 = gq(e + 0x10);
+                let mut extra = String::new();
+                for (n, v) in [("q0", q0), ("q1", q1), ("q2", q2)] {
+                    if let Some(s) = image_site(hproc, v, modules) { extra.push_str(&format!(" {n}={s}")); }
+                    if let Some(st) = av_ascii(hproc, v) { extra.push_str(&format!(" {n}_str={st:?}")); }
+                }
+                eprintln!("[AVREG] slot[{i}] @0x{e:x}: 0x{q0:x} 0x{q1:x} 0x{q2:x}{extra}");
+            }
+            let blob_end = ent_ptr.wrapping_add((cnt2 as u64) * 0x18);
+            if b_ptr > blob_end && b_ptr - blob_end < 0x1000 {
+                let n = ((b_ptr - blob_end) / 4).min(24);
+                let mut s = String::new();
+                for j in 0..n { s.push_str(&format!(" 0x{:x}", read_u32(hproc, blob_end.wrapping_add(j * 4)).unwrap_or(0))); }
+                eprintln!("[AVREG] dwords[0..{n}] between slots and B ({} bytes):{s}", b_ptr - blob_end);
+            }
+        }
+        unsafe { ReadProcessMemory(hproc, exe_base.wrapping_add(0x6d30fe8) as *const c_void, hb.as_mut_ptr(), 8, &mut hgot); }
+        if hgot == 8 {
+            let hs: Vec<String> = hb.iter().map(|b| format!("{b:02x}")).collect();
+            eprintln!("[AVREG] handles @exe+0x6d30fe8 = {}", hs.join(" "));
+            if a_ptr != 0 && b_ptr != 0 {
+                for i in 0..8usize {
+                    let h = hb[i] as u64;
+                    if h >= 8 { eprintln!("[AVREG] i={i} h=0x{h:02x} (h>=8: A dump is 8 entries)"); continue; }
+                    let d = read_u32(hproc, a_ptr.wrapping_add(h * 4)).unwrap_or(0);
+                    let idx = ((d >> 15) & 0x1ff) as u64;
+                    let obj = gq(b_ptr.wrapping_add(idx * 8));
+                    let cls = if obj == 0 { "NULL".to_string() } else {
+                        let first = gq(obj);
+                        format!("obj=0x{obj:x}{} [obj]=0x{first:x}{}", site(obj), site(first))
+                    };
+                    eprintln!("[AVREG] i={i} h=0x{h:02x} A[h]=0x{d:08x} idx=0x{idx:x} B[idx]={cls}");
+                }
+            }
+        } else {
+            eprintln!("[AVREG] handles read got=0x{hgot:x}");
+        }
+    }
+    let loop_ras = [0x5e50fc5u64, 0x5e50ffdu64, 0x5e51035u64, 0x5e5106du64];
+    let mut st = String::new();
+    let mut own_i: Option<usize> = None;
+    let mut own_off = 0u64;
+    for k in 0..24u64 {
+        match read_u64(hproc, rsp.wrapping_add(k * 8)) {
+            Some(q) => {
+                let rva = q.wrapping_sub(exe_base);
+                let mut tag = String::new();
+                if let Some(i) = loop_ras.iter().position(|&x| x == rva) {
+                    tag = format!(" <resolver_call i={i}>");
+                    if own_i.is_none() { own_i = Some(i); own_off = k * 8; }
+                }
+                st.push_str(&format!(" +0x{:x}=0x{:x}{}{tag}", k * 8, q, site(q)));
+            }
+            None => { st.push_str(&format!(" +0x{:x}=<unreadable>", k * 8)); break; }
+        }
+    }
+    eprintln!("[AVREG] [rsp]=0x{rsp:x} 24 qwords:{st}");
+    if let Some(i) = own_i {
+        let h = if hgot == 8 { hb[i] as u64 } else { 0xff };
+        let d = if a_ptr != 0 && h < 8 { read_u32(hproc, a_ptr.wrapping_add(h * 4)).unwrap_or(0) } else { 0 };
+        let idx = ((d >> 15) & 0x1ff) as u64;
+        let obj = if b_ptr != 0 { gq(b_ptr.wrapping_add(idx * 8)) } else { 0 };
+        eprintln!("[AVREG] own path: [rsp+0x{own_off:x}] -> resolver call i={i} (handler exe+0xb5a490, caller exe+0x5e50f40) h=0x{h:02x} d=0x{d:08x} idx=0x{idx:x} obj=0x{obj:x}{} desc[0]=rax=0x{rax:x}", site(obj));
+    } else {
+        eprintln!("[AVREG] own path: resolver return address not in [rsp..+0xC0]; crash may be in a later resolve or another caller");
+    }
+}
+
+fn dump_call_target(hproc: HANDLE, tid: u32, modules: &BTreeMap<u64, String>) {
+    if std::env::var("MDBG_DUMP_CALLTARGET").ok().as_deref() != Some("1") { return; }
+    let hthread = unsafe { OpenThread(0x48, 0, tid) };
+    if hthread == 0 { eprintln!("[MEM] OpenThread failed"); return; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        eprintln!("[MEM] GetThreadContext failed"); unsafe { CloseHandle(hthread); } return;
+    }
+    let rdx = rd_u64(&ctx.0, 0x88);
+    unsafe { CloseHandle(hthread); }
+    let p = read_u64(hproc, rdx).unwrap_or(0);
+    let fp = read_u64(hproc, p.wrapping_add(0x360)).unwrap_or(0);
+    eprintln!("[MEM] rdx=0x{:x} p=0x{:x} fp=0x{:x} fp_site={}", rdx, p, fp, module_site(fp, modules));
+    let mut q = String::new();
+    for off in (0x300usize..0x340).step_by(8) {
+        q.push_str(&format!(" +{:#x}=0x{:016x}", off, read_u64(hproc, p.wrapping_add(off as u64)).unwrap_or(0)));
+    }
+    eprintln!("[MEM] p+0x300..0x340:{q}");
+}
+
 fn dump_frame(hproc: HANDLE, tid: u32) {
     let hthread = unsafe { OpenThread(0x48, 0, tid) };
     if hthread == 0 { return; }
@@ -733,23 +1333,246 @@ fn dump_frame(hproc: HANDLE, tid: u32) {
     unsafe { CloseHandle(hthread); }
 }
 
-/// Compact log-and-continue hit logger. Tuned for FCompression::UncompressMemory:
-/// rcx=format, rdx=dest, r8=destSize, r9=src, [rsp+0x28]=srcSize, [rsp]=caller.
-fn trace_hit(hproc: HANDLE, tid: u32, exe_base: u64, n: u64) {
+fn instance_name(hproc: HANDLE, rdi: u64) -> String {
+    if rdi < 0x10000 { return "<no-rdi>".to_string(); }
+    let q = match read_u64(hproc, rdi.wrapping_add(0xD08)) {
+        Some(v) => v,
+        None => return "<unreadable>".to_string(),
+    };
+    if q < 0x10000 { return "<null>".to_string(); }
+    let mut b = [0u8; 64];
+    let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, q as *const c_void, b.as_mut_ptr(), 64, &mut got) };
+    if ok == 0 || got == 0 { return "<unreadable>".to_string(); }
+    let end = b[..got].iter().position(|&c| c == 0).unwrap_or(got);
+    let s: String = b[..end].iter().map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' }).collect();
+    format!("\"{s}\"")
+}
+
+fn pool_suffix(hproc: HANDLE, inst: u64) -> String {
+    if inst < 0x10000 { return String::new(); }
+    let pool = match read_u64(hproc, inst.wrapping_add(0xCF0)) {
+        Some(v) if v > 0x10000 => v,
+        _ => return String::new(),
+    };
+    let strings = short_strings(hproc, pool, 0x200);
+    if strings.is_empty() { String::new() } else { format!(" pool=[{}]", strings.join(" | ")) }
+}
+
+fn key_suffix(hproc: HANDLE, rdx: u64) -> String {
+    if rdx < 0x10000 { return format!(" key=<null rdx=0x{rdx:x}>"); }
+    let mut parts = Vec::new();
+    for i in 0..4u64 {
+        match read_u64(hproc, rdx.wrapping_add(i * 8)) {
+            Some(v) => parts.push(format!("0x{v:x}")),
+            None => return format!(" key=<unreadable rdx=0x{rdx:x}>"),
+        }
+    }
+    let dw = |off: u64| match read_u32(hproc, rdx.wrapping_add(off)) {
+        Some(v) => format!("0x{v:08x}"),
+        None => "<na>".to_string(),
+    };
+    format!(" key=[{}] dw10={} dw14={}", parts.join(","), dw(0x10), dw(0x14))
+}
+
+fn hit_report(hproc: HANDLE, tid: u32, rva: u64, total: u64, bp_n: u64, start: &std::time::Instant, modules: &BTreeMap<u64, String>, hit_name: bool, hit_key: bool, hit_dump: bool) -> Option<Ctx> {
     let hthread = unsafe { OpenThread(0x48, 0, tid) };
-    if hthread == 0 { return; }
+    if hthread == 0 {
+        eprintln!("[HIT] n={total} k={bp_n} rva=0x{rva:x} tid={tid} t_ms={} ctx=<open-thread-failed>", start.elapsed().as_millis());
+        return None;
+    }
     let mut ctx = Ctx([0u8; 1256]);
     ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
-    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 { unsafe { CloseHandle(hthread); } return; }
+    let ok = unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) };
+    unsafe { CloseHandle(hthread); }
+    if ok == 0 {
+        eprintln!("[HIT] n={total} k={bp_n} rva=0x{rva:x} tid={tid} t_ms={} ctx=<get-context-failed>", start.elapsed().as_millis());
+        return None;
+    }
     let g = |o: usize| rd_u64(&ctx.0, o);
+    let mut extra = String::new();
+    if hit_name {
+        let inst = if rva == 0x247c8c0 { g(0x88) } else { g(0xB0) };
+        extra.push_str(&format!(" name={}", instance_name(hproc, inst)));
+        if rva == 0x247c8c0 {
+            extra.push_str(&pool_suffix(hproc, inst));
+        }
+    }
+    if hit_key && rva == 0x247c823 {
+        extra.push_str(&key_suffix(hproc, g(0x88)));
+    }
+    if hit_key && rva == 0x247c828 {
+        extra.push_str(if g(0x78) == 0 { " ret=miss" } else { " ret=hit" });
+    }
     let rsp = g(0x98);
     let caller = read_u64(hproc, rsp).unwrap_or(0);
-    let src_size = read_u64(hproc, rsp + 0x28).unwrap_or(0);
-    let (rcx, rdx, r8, r9) = (g(0x80), g(0x88), g(0xB8), g(0xC0));
-    let src0 = read_u64(hproc, r9).unwrap_or(0);
-    eprintln!("[TRACE {n}] caller=+{:#x} fmt={:#x} dest={:#x} destSize={:#x} src={:#x} srcSize={:#x} src0={:#018x}",
-        caller.wrapping_sub(exe_base), rcx, rdx, r8, r9, src_size, src0);
-    unsafe { CloseHandle(hthread); }
+    eprintln!("[HIT] n={total} k={bp_n} rva=0x{rva:x} tid={tid} t_ms={} caller={} rsp=0x{rsp:x} rax=0x{:x} rcx=0x{:x} rdx=0x{:x} r8=0x{:x} r9=0x{:x} rsi=0x{:x} rdi=0x{:x} r10=0x{:x} r11=0x{:x}{extra}",
+        start.elapsed().as_millis(), module_site(caller, modules), g(0x78), g(0x80), g(0x88), g(0xB8), g(0xC0), g(0xA8), g(0xB0), g(0xC8), g(0xD0));
+    if hit_dump {
+        hit_dump_regs(hproc, &ctx);
+    }
+    Some(ctx)
+}
+
+fn hit_dump_regs(hproc: HANDLE, ctx: &Ctx) {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static N: AtomicU32 = AtomicU32::new(0);
+    const CAP: u32 = 2000;
+    for (name, off) in [("rcx", 0x80usize), ("rdx", 0x88), ("r8", 0xB8), ("r9", 0xC0), ("rdi", 0xB0), ("rsi", 0xA8)] {
+        let addr = rd_u64(&ctx.0, off);
+        if addr < 0x10000 { continue; }
+        if N.load(Ordering::Relaxed) >= CAP { return; }
+        let mut q: [Option<u64>; 8] = [None; 8];
+        let mut bytes = [0u8; 64];
+        let mut known = [false; 64];
+        let mut got = 0usize;
+        let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, bytes.as_mut_ptr(), 64, &mut got) };
+        if ok != 0 && got == 64 {
+            for i in 0..8 {
+                q[i] = Some(rd_u64(&bytes, i * 8));
+            }
+            known = [true; 64];
+        } else {
+            for i in 0..8 {
+                if let Some(v) = read_u64(hproc, addr.wrapping_add((i * 8) as u64)) {
+                    q[i] = Some(v);
+                    bytes[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+                    for j in 0..8 { known[i * 8 + j] = true; }
+                }
+            }
+            if q.iter().all(|v| v.is_none()) { continue; }
+        }
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n >= CAP { return; }
+        let qs: Vec<String> = q.iter().map(|v| match v { Some(x) => format!("0x{x:016x}"), None => "na".to_string() }).collect();
+        let ascii: String = (0..64usize).map(|i| {
+            if !known[i] { return '.'; }
+            let c = bytes[i];
+            if (0x20..0x7f).contains(&c) { c as char } else { '.' }
+        }).collect();
+        eprintln!("[DUMP] n={} reg={name} addr=0x{addr:x} q=[{}] ascii=\"{ascii}\"", n + 1, qs.join(" "));
+    }
+}
+
+fn cstr_ascii(hproc: HANDLE, ptr: u64, max: usize) -> Option<String> {
+    if ptr < 0x10000 { return None; }
+    let mut b = vec![0u8; max];
+    let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, ptr as *const c_void, b.as_mut_ptr(), max, &mut got) };
+    if ok == 0 || got < 4 { return None; }
+    let end = b[..got].iter().position(|&c| c == 0).unwrap_or(got);
+    if end < 3 || !b[..end].iter().all(|&c| (0x20..0x7f).contains(&c)) { return None; }
+    Some(String::from_utf8_lossy(&b[..end]).into_owned())
+}
+
+fn node_report(hproc: HANDLE, tag: &str, ptr: u64, exe_base: u64) {
+    let mgr = read_u64(hproc, exe_base.wrapping_add(0x9dd6ef0)).unwrap_or(0);
+    if ptr < 0x10000 {
+        eprintln!("[NODE] tag={tag} ptr=0x{ptr:x} <null> mgr=0x{mgr:x}");
+        return;
+    }
+    let vt = read_u64(hproc, ptr).unwrap_or(0);
+    let b = read_u64(hproc, ptr.wrapping_add(0xc78)).unwrap_or(0);
+    let mut s = String::new();
+    let mut nz = 0u32;
+    if b > 0x10000 {
+        for i in 0..8u64 {
+            let v = read_u64(hproc, b.wrapping_add(i * 8)).unwrap_or(0);
+            if v != 0 { nz += 1; }
+            s.push_str(&format!(" 0x{v:x}"));
+        }
+    }
+    eprintln!("[NODE] tag={tag} ptr=0x{ptr:x} vt=0x{vt:x} mgr=0x{mgr:x} same_mgr={} B(+0xC78)=0x{b:x} nz={nz}/8 B[0..8]:{s}", ptr == mgr);
+}
+
+fn mgr_report(hproc: HANDLE, exe_base: u64, tag: &str) {
+    let mgr = read_u64(hproc, exe_base.wrapping_add(0x9dd6ef0)).unwrap_or(0);
+    if mgr == 0 {
+        eprintln!("[MGR] tag={tag} mgr=0");
+        return;
+    }
+    let vt = read_u64(hproc, mgr).unwrap_or(0);
+    let a = read_u64(hproc, mgr.wrapping_add(0xc68)).unwrap_or(0);
+    let b = read_u64(hproc, mgr.wrapping_add(0xc78)).unwrap_or(0);
+    let c = read_u64(hproc, mgr.wrapping_add(0xc80)).unwrap_or(0);
+    let cnt = fav_u16(hproc, mgr.wrapping_add(0xcf8)).unwrap_or(0xffff);
+    let mut s = String::new();
+    let mut nz = 0u32;
+    if b > 0x10000 {
+        for i in 0..8u64 {
+            let v = read_u64(hproc, b.wrapping_add(i * 8)).unwrap_or(0);
+            if v != 0 { nz += 1; }
+            s.push_str(&format!(" 0x{v:x}"));
+        }
+    }
+    eprintln!("[MGR] tag={tag} mgr=0x{mgr:x} vt=0x{vt:x} A(c68)=0x{a:x} B(c78)=0x{b:x} nz={nz}/8 C(c80)=0x{c:x} cnt(cf8)=0x{cnt:x} B[0..8]:{s}");
+}
+
+fn short_strings(hproc: HANDLE, ptr: u64, len: usize) -> Vec<String> {
+    let n = len.clamp(16, 0x2000);
+    let mut buf = vec![0u8; n];
+    let mut got = 0usize;
+    unsafe { ReadProcessMemory(hproc, ptr as *const c_void, buf.as_mut_ptr(), n, &mut got); }
+    let buf = &buf[..got];
+    let mut out = Vec::new();
+    for (off, s) in ascii_runs(buf, 5) {
+        out.push(format!("+0x{off:x}={s:?}"));
+        if out.len() >= 10 { return out; }
+    }
+    if buf.len() >= 2 {
+        let mut i = 0usize;
+        while i + 2 <= buf.len() && out.len() < 10 {
+            let mut s = String::new();
+            let mut j = i;
+            while j + 2 <= buf.len() {
+                let c = u16::from_le_bytes([buf[j], buf[j + 1]]);
+                if !(0x20..=0x7e).contains(&c) { break; }
+                s.push(c as u8 as char);
+                j += 2;
+            }
+            if s.chars().count() >= 5 {
+                out.push(format!("+0x{i:x}w={s:?}"));
+                i = j + 2;
+            } else {
+                i += 2;
+            }
+        }
+    }
+    out
+}
+
+fn hit_probe(hproc: HANDLE, tid: u32, rva: u64, ctx: Option<&Ctx>, exe_base: u64, dump_instance_on: bool, blob_dump_on: bool, blob_out: Option<&str>, hit_mgr: bool) {
+    if exe_base == 0 { return; }
+    let g = |o: usize| ctx.map(|c| rd_u64(&c.0, o)).unwrap_or(0);
+    match rva {
+        0x247b530 => {
+            eprintln!("[FACTORY] name={:?} edx=0x{:x}", cstr_ascii(hproc, g(0x80), 32), g(0x88) as u32);
+            mgr_report(hproc, exe_base, "FACTORY");
+        }
+        0x247b6c0 => {
+            node_report(hproc, "LOADER", g(0x80), exe_base);
+            mgr_report(hproc, exe_base, "LOADER");
+            if blob_dump_on { dump_blob(hproc, tid, blob_out); }
+        }
+        0x247c8c0 => {
+            node_report(hproc, "BINDER", g(0x88), exe_base);
+            mgr_report(hproc, exe_base, "BINDER");
+            if dump_instance_on { dump_instance(hproc, tid); }
+        }
+        0x247b5f2 => {
+            if dump_instance_on { dump_instance(hproc, tid); }
+        }
+        0x1adcc20 => {
+            eprintln!("[REGISTRY] name={:?} edx=0x{:x}", cstr_ascii(hproc, g(0x80), 40), g(0x88) as u32);
+            mgr_report(hproc, exe_base, "REGISTRY");
+        }
+        0x5e50dd0 => { mgr_report(hproc, exe_base, "GETTER"); }
+        0x5e50f40 => {
+            mgr_report(hproc, exe_base, "RESOLVER");
+            if hit_mgr { dump_hit_mgr(hproc, exe_base); }
+        }
+        _ => {}
+    }
 }
 
 fn read_u64(hproc: HANDLE, addr: u64) -> Option<u64> {
@@ -757,6 +1580,365 @@ fn read_u64(hproc: HANDLE, addr: u64) -> Option<u64> {
     let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, b.as_mut_ptr(), 8, &mut got) };
     if ok != 0 && got == 8 { Some(u64::from_le_bytes(b)) } else { None }
 }
+
+fn read_u32(hproc: HANDLE, addr: u64) -> Option<u32> {
+    let mut b = [0u8; 4]; let mut got = 0usize;
+    let ok = unsafe { ReadProcessMemory(hproc, addr as *const c_void, b.as_mut_ptr(), 4, &mut got) };
+    if ok != 0 && got == 4 { Some(u32::from_le_bytes(b)) } else { None }
+}
+
+fn hit_mgr_lines(hproc: HANDLE, exe_base: u64) -> Vec<String> {
+    let mut out = Vec::new();
+    let mgr = match read_u64(hproc, exe_base + 0x9dd6ef0) {
+        Some(v) => v,
+        None => { out.push("[MGR] mgr=<unreadable>".to_string()); return out; }
+    };
+    if mgr == 0 { out.push("[MGR] mgr=0".to_string()); return out; }
+    let a = read_u64(hproc, mgr + 0xC68).unwrap_or(0);
+    let b = read_u64(hproc, mgr + 0xC78).unwrap_or(0);
+    let c = read_u64(hproc, mgr + 0xC80).unwrap_or(0);
+    let v = read_u64(hproc, mgr + 0xD78).unwrap_or(0);
+    let cnt = fav_u16(hproc, mgr + 0xCF8).unwrap_or(0);
+    out.push(format!("[MGR] mgr=0x{mgr:x} A(c68)=0x{a:x} B(c78)=0x{b:x} C(c80)=0x{c:x} V(d78)=0x{v:x} cnt(cf8)=0x{cnt:x}"));
+    let mut objs = Vec::new();
+    let mut descs = Vec::new();
+    let mut vals = Vec::new();
+    for i in 0..8u64 {
+        objs.push(match read_u64(hproc, b + i * 8) { Some(x) => format!("0x{x:x}"), None => "<na>".to_string() });
+        descs.push(match read_u32(hproc, a + i * 4) { Some(x) => format!("0x{x:x}"), None => "<na>".to_string() });
+        vals.push(match read_u64(hproc, v + i * 8) { Some(x) => format!("0x{x:x}"), None => "<na>".to_string() });
+    }
+    out.push(format!("[MGR] B[0..8]: {}", objs.join(" ")));
+    out.push(format!("[MGR] A[0..8]: {}", descs.join(" ")));
+    out.push(format!("[MGR] V[0..8]: {}", vals.join(" ")));
+    out
+}
+
+fn dump_hit_mgr(hproc: HANDLE, exe_base: u64) {
+    for l in hit_mgr_lines(hproc, exe_base) { eprintln!("{l}"); }
+}
+
+fn read_ctx_rdx(_hproc: HANDLE, tid: u32) -> Option<u64> {
+    let hthread = unsafe { OpenThread(0x48, 0, tid) };
+    if hthread == 0 { return None; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    let ok = unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) };
+    unsafe { CloseHandle(hthread); }
+    if ok == 0 { return None; }
+    Some(rd_u64(&ctx.0, 0x88))
+}
+
+fn blob_file_path(n: u64, out: Option<&str>, extra: &str) -> std::path::PathBuf {
+    let base = match out {
+        Some(s) if !s.trim().is_empty() => std::path::PathBuf::from(s),
+        _ => {
+            let temp = std::env::var("TEMP").unwrap_or_else(|_| ".".to_string());
+            std::path::Path::new(&temp).join("tombox").join("blob.bin")
+        }
+    };
+    if n <= 1 && extra.is_empty() { return base; }
+    let stem = base.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "blob".to_string());
+    let stem = format!("{stem}{extra}");
+    let name = match base.extension().map(|s| s.to_string_lossy().to_string()) {
+        Some(ext) if n <= 1 => format!("{stem}.{ext}"),
+        Some(ext) => format!("{stem}_{n}.{ext}"),
+        None if n <= 1 => stem,
+        None => format!("{stem}_{n}"),
+    };
+    base.with_file_name(name)
+}
+
+fn save_region(hproc: HANDLE, ptr: u64, sizes: &[usize], path: &std::path::Path) -> Option<(usize, usize)> {
+    for &size in sizes {
+        if size == 0 { continue; }
+        let mut buf = vec![0u8; size];
+        let mut got = 0usize;
+        let ok = unsafe { ReadProcessMemory(hproc, ptr as *const c_void, buf.as_mut_ptr(), size, &mut got) };
+        if ok != 0 && got > 0 {
+            if let Some(p) = path.parent() { let _ = std::fs::create_dir_all(p); }
+            return match std::fs::write(path, &buf[..got]) {
+                Ok(_) => Some((size, got)),
+                Err(e) => { eprintln!("[BLOBDUMP] write failed out={} err={e}", path.display()); None }
+            };
+        }
+    }
+    None
+}
+
+fn dump_plan(hproc: HANDLE, ctx: &Ctx) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let rdi = rd_u64(&ctx.0, 0xB0);
+    let q3 = if rdi >= 0x10000 { read_u64(hproc, rdi.wrapping_add(0x18)).unwrap_or(0) } else { 0 };
+    let q5 = if rdi >= 0x10000 { read_u64(hproc, rdi.wrapping_add(0x28)).unwrap_or(0) } else { 0 };
+    let q1 = if rdi >= 0x10000 { read_u64(hproc, rdi.wrapping_add(8)) } else { None };
+    let mut buf: Vec<u8> = Vec::new();
+    let mut saved = "-".to_string();
+    if let Some(p) = q1 {
+        if p >= 0x10000 {
+            buf = read_until_fault(hproc, p, 0x20000);
+            if n <= 60 && !buf.is_empty() {
+                let temp = std::env::var("TEMP").unwrap_or_else(|_| ".".to_string());
+                let dir = std::path::Path::new(&temp).join("tombox").join("plans");
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("plan_{n}.bin"));
+                if std::fs::write(&path, &buf).is_ok() { saved = path.to_string_lossy().to_string(); }
+            }
+        }
+    }
+    let mut dxbc = 0u64;
+    let mut xdat = 0u64;
+    let mut hash = 0u64;
+    let mut zero = 0u64;
+    for i in 0..buf.len() {
+        if buf[i] == 0 { zero += 1; }
+        if i + 4 <= buf.len() {
+            let w = &buf[i..i + 4];
+            if w == b"DXBC" { dxbc += 1; }
+            else if w == b"XDAT" { xdat += 1; }
+            else if w == b"HASH" { hash += 1; }
+        }
+    }
+    let len = buf.len();
+    let zero_frac = if len == 0 { 0.0 } else { zero as f64 / len as f64 };
+    let head: String = buf.iter().take(16).map(|b| format!("{b:02x}")).collect();
+    let q1v = q1.unwrap_or(0);
+    eprintln!("[PLAN] n={n} rdi=0x{rdi:x} q1=0x{q1v:x} q3=0x{q3:x} flags_q5=0x{q5:x} saved={saved} dxbc={dxbc} xdat={xdat} hash={hash} zero_frac={zero_frac:.3} head={head}");
+}
+
+fn dump_blob(hproc: HANDLE, tid: u32, out: Option<&str>) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed) + 1;
+    let rdx = match read_ctx_rdx(hproc, tid) {
+        Some(v) => v,
+        None => { eprintln!("[BLOBDUMP] n={n} rdx=<unreadable>"); return; }
+    };
+    let fmt = |v: Option<u32>| v.map(|x| format!("0x{x:08x}")).unwrap_or_else(|| "<na>".to_string());
+    let magic = fmt(read_u32(hproc, rdx));
+    let dword4 = fmt(read_u32(hproc, rdx.wrapping_add(4)));
+    let path = blob_file_path(n, out, "");
+    if n > 16 {
+        eprintln!("[BLOBDUMP] n={n} ptr=0x{rdx:x} files-skipped cap=16 magic={magic} dword4={dword4}");
+    } else {
+        match save_region(hproc, rdx, &[0x40000, 0x10000, 0x4000, 0x1000, 0x200], &path) {
+            Some((size, got)) => eprintln!("[BLOBDUMP] n={n} ptr=0x{rdx:x} len=0x{got:x} req=0x{size:x} out={} magic={magic} dword4={dword4}", path.display()),
+            None => eprintln!("[BLOBDUMP] n={n} ptr=0x{rdx:x} len=<read-failed> out={} magic={magic} dword4={dword4}", path.display()),
+        }
+    }
+    let data_ptr = {
+        let mut hit = if read_u32(hproc, rdx) == Some(0x01066853) { rdx } else { 0 };
+        if hit == 0 {
+            for i in 0..8u64 {
+                let p = read_u64(hproc, rdx.wrapping_add(i * 8)).unwrap_or(0);
+                if p > 0x10000 && read_u32(hproc, p) == Some(0x01066853) { hit = p; break; }
+            }
+        }
+        hit
+    };
+    if data_ptr != 0 {
+        let dmagic = read_u32(hproc, data_ptr);
+        let dd4 = read_u32(hproc, data_ptr.wrapping_add(4));
+        let dpath = blob_file_path(n, out, "_data");
+        let dsz = dd4.filter(|&v| (8..=0x40000).contains(&v)).map(|v| v as usize);
+        let mut sizes = Vec::new();
+        if let Some(s) = dsz { sizes.push(s); }
+        sizes.extend_from_slice(&[0x40000usize, 0x10000, 0x4000, 0x1000, 0x200]);
+        if n <= 16 {
+            match save_region(hproc, data_ptr, &sizes, &dpath) {
+                Some((size, got)) => eprintln!("[BLOBDUMP] n={n} data_ptr=0x{data_ptr:x} data_len=0x{got:x} data_req=0x{size:x} data_out={} data_magic={} data_dword4={}", dpath.display(), fmt(dmagic), fmt(dd4)),
+                None => eprintln!("[BLOBDUMP] n={n} data_ptr=0x{data_ptr:x} data_len=<read-failed> data_out={} data_magic={} data_dword4={}", dpath.display(), fmt(dmagic), fmt(dd4)),
+            }
+        } else {
+            eprintln!("[BLOBDUMP] n={n} data_ptr=0x{data_ptr:x} data_files-skipped data_magic={} data_dword4={}", fmt(dmagic), fmt(dd4));
+        }
+        let slen = dd4.filter(|&v| (8..=0x8000).contains(&v)).map(|v| v as usize).unwrap_or(0x800);
+        let strs = short_strings(hproc, data_ptr.wrapping_add(8), slen.saturating_sub(8));
+        eprintln!("[BLOBDUMP] n={n} data_strings({}): {}", strs.len(), strs.join(" | "));
+    }
+}
+
+fn dump_instance(hproc: HANDLE, tid: u32) {
+    let rdx = match read_ctx_rdx(hproc, tid) {
+        Some(v) => v,
+        None => { eprintln!("[INST] rdx=<unreadable>"); return; }
+    };
+    eprintln!("[INST] ptr=0x{rdx:x} tid={tid}");
+    let offs: [u64; 20] = [
+        0xC38, 0xC40, 0xC48, 0xC50, 0xC58, 0xC60, 0xC68, 0xC70, 0xC78, 0xC80,
+        0xC88, 0xC90, 0xC98, 0xCA0, 0xCE0, 0xCE8, 0xCF0, 0xCF8, 0xD00, 0xD08,
+    ];
+    for off in offs {
+        let q = match read_u64(hproc, rdx.wrapping_add(off)) {
+            Some(v) => v,
+            None => { eprintln!("[INST] +0x{off:04x}=<unreadable>"); continue; }
+        };
+        if q == 0 { eprintln!("[INST] +0x{off:04x}=0x0"); continue; }
+        let mut d = String::new();
+        for i in 0..4u64 {
+            match read_u32(hproc, q.wrapping_add(i * 4)) {
+                Some(v) => d.push_str(&format!(" 0x{v:08x}")),
+                None => d.push_str(" <na>"),
+            }
+        }
+        eprintln!("[INST] +0x{off:04x}=0x{q:x} dwords:{d}");
+    }
+    let b = read_u64(hproc, rdx.wrapping_add(0xC78)).unwrap_or(0);
+    let mut q = String::new();
+    for i in 0..8u64 {
+        q.push_str(&format!(" 0x{:x}", read_u64(hproc, b.wrapping_add(i * 8)).unwrap_or(0)));
+    }
+    eprintln!("[INST] B(+0xc78)=0x{b:x} entries[0..8]:{q}");
+}
+
+fn arm_b_watch(hproc: HANDLE, tid: u32, exe_base: u64) {
+    let mgr = read_u64(hproc, exe_base + 0x9dd6ef0).unwrap_or(0);
+    if mgr == 0 {
+        eprintln!("[BWATCH] mgr=0 at arm point; module table not built");
+        return;
+    }
+    let b = read_u64(hproc, mgr + 0xC78).unwrap_or(0);
+    eprintln!("[BWATCH] mgr=0x{mgr:x} B=0x{b:x}");
+    let mut q = String::new();
+    for i in 0..8u64 {
+        q.push_str(&format!(" [{i}]=0x{:x}", read_u64(hproc, b.wrapping_add(i * 8)).unwrap_or(0)));
+    }
+    eprintln!("[BWATCH] B[0..8]:{q}");
+    if b == 0 {
+        eprintln!("[BWATCH] B=NULL; data watchpoints not armed");
+        return;
+    }
+    let off = std::env::var("MDBG_WATCH_B_OFF").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    if off % 8 != 0 {
+        eprintln!("[BWATCH] offset {off} not 8-byte aligned; data watchpoints not armed");
+        return;
+    }
+    let w = b + off;
+    eprintln!("[BWATCH] watched qword at 0x{w:x} (B+0x{off:x})");
+    let hthread = unsafe { OpenThread(0x58, 0, tid) };
+    if hthread == 0 {
+        eprintln!("[BWATCH] OpenThread failed err={}", unsafe { GetLastError() });
+        return;
+    }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0013u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        eprintln!("[BWATCH] GetThreadContext failed err={}", unsafe { GetLastError() });
+        unsafe { CloseHandle(hthread); }
+        return;
+    }
+    let dr7: u64 = 0x1 | (0x1 << 16) | (0x3 << 18);
+    wr_u64(&mut ctx.0, 0x48, w);
+    wr_u64(&mut ctx.0, 0x50, 0);
+    wr_u64(&mut ctx.0, 0x58, 0);
+    wr_u64(&mut ctx.0, 0x60, 0);
+    wr_u64(&mut ctx.0, 0x68, 0);
+    wr_u64(&mut ctx.0, 0x70, dr7);
+    let ok = unsafe { SetThreadContext(hthread, ctx.0.as_ptr()) };
+    let mut chk = Ctx([0u8; 1256]);
+    chk.0[0x30..0x34].copy_from_slice(&0x0010_0013u32.to_le_bytes());
+    let cok = unsafe { GetThreadContext(hthread, chk.0.as_mut_ptr()) };
+    unsafe { CloseHandle(hthread); }
+    eprintln!("[BWATCH] tid={tid} armed Dr0=0x{w:x} len=8 rw=write Dr1..Dr3=0 Dr6=0 Dr7=0x{dr7:x} set={ok} aligned={} readback_get={cok} rb_Dr0=0x{:x} rb_Dr7=0x{:x} (this kernel/hypervisor honors only local slot 0)",
+        w % 8 == 0, rd_u64(&chk.0, 0x48), rd_u64(&chk.0, 0x70));
+}
+
+fn bwatch_data_bp(hproc: HANDLE, tid: u32, exe_base: u64, modules: &BTreeMap<u64, String>) -> bool {
+    let hthread = unsafe { OpenThread(0x58, 0, tid) };
+    if hthread == 0 { return false; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0013u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 {
+        unsafe { CloseHandle(hthread); }
+        return false;
+    }
+    let dr6 = rd_u64(&ctx.0, 0x68);
+    if dr6 & 0xF == 0 {
+        unsafe { CloseHandle(hthread); }
+        return false;
+    }
+    let g = |o: usize| rd_u64(&ctx.0, o);
+    let rip = g(0xF8);
+    let rsp = g(0x98);
+    eprintln!("[BWATCH-HIT] rip=0x{rip:x} ({}) tid={tid} dr6=0x{dr6:x}", module_site(rip, modules));
+    eprintln!("[BWATCH-HIT] rax=0x{:x} rcx=0x{:x} rdx=0x{:x} rsi=0x{:x} rdi=0x{:x} r8=0x{:x} r9=0x{:x} r10=0x{:x} r11=0x{:x}",
+        g(0x78), g(0x80), g(0x88), g(0xA8), g(0xB0), g(0xB8), g(0xC0), g(0xC8), g(0xD0));
+    let mut st = String::new();
+    for k in 0..8u64 {
+        match read_u64(hproc, rsp.wrapping_add(k * 8)) {
+            Some(v) => st.push_str(&format!(" [{k}]=0x{v:x}")),
+            None => { st.push_str(&format!(" [{k}]=<unreadable>")); break; }
+        }
+    }
+    eprintln!("[BWATCH-HIT] [rsp]=0x{rsp:x}:{st}");
+    let mgr = read_u64(hproc, exe_base + 0x9dd6ef0).unwrap_or(0);
+    let b = if mgr != 0 { read_u64(hproc, mgr + 0xC78).unwrap_or(0) } else { 0 };
+    eprintln!("[BWATCH-HIT] mgr=0x{mgr:x} B=0x{b:x}");
+    let mut q = String::new();
+    for i in 0..8u64 {
+        q.push_str(&format!(" [{i}]=0x{:x}", read_u64(hproc, b.wrapping_add(i * 8)).unwrap_or(0)));
+    }
+    eprintln!("[BWATCH-HIT] B[0..8]:{q}");
+    for o in [0x48usize, 0x50, 0x58, 0x60, 0x68, 0x70] {
+        wr_u64(&mut ctx.0, o, 0);
+    }
+    let ok = unsafe { SetThreadContext(hthread, ctx.0.as_ptr()) };
+    unsafe { CloseHandle(hthread); }
+    eprintln!("[BWATCH-HIT] Dr0..Dr7 cleared set={ok}; terminating debuggee");
+    unsafe { TerminateProcess(hproc, 1); }
+    true
+}
+
+fn remote_sleep(hproc: HANDLE, tid: u32, bp_addr: u64, bp_orig: u8, ms: u32, modules: &BTreeMap<u64, String>) -> bool {
+    let own_k32 = unsafe { GetModuleHandleW(wide("kernel32.dll").as_ptr()) } as u64;
+    if own_k32 == 0 { return false; }
+    let own_sleep = unsafe { GetProcAddress(own_k32 as HANDLE, b"Sleep\0".as_ptr()) } as u64;
+    if own_sleep == 0 { return false; }
+    let own_rva = own_sleep - own_k32;
+    let (child_k32, matched) = match modules.iter().find(|(_, n)| n.eq_ignore_ascii_case("kernel32.dll")) {
+        Some((b, _)) => (*b, true),
+        None => (own_k32, false),
+    };
+    let sleep_addr = child_k32 + own_rva;
+    let hthread = unsafe { OpenThread(0x58, 0, tid) };
+    if hthread == 0 { return false; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    if unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } == 0 { unsafe { CloseHandle(hthread); } return false; }
+    let rsp = rd_u64(&ctx.0, 0x98);
+    if rsp < 0x10000 { unsafe { CloseHandle(hthread); } return false; }
+    let new_rsp = rsp - 8;
+    let ret = bp_addr.to_le_bytes();
+    let mut wr = 0usize;
+    let wok = unsafe { WriteProcessMemory(hproc, new_rsp as *mut c_void, ret.as_ptr(), 8, &mut wr) };
+    if wok == 0 || wr != 8 { unsafe { CloseHandle(hthread); } return false; }
+    let ob = [bp_orig];
+    unsafe { WriteProcessMemory(hproc, bp_addr as *mut c_void, ob.as_ptr(), 1, &mut wr); }
+    wr_u64(&mut ctx.0, 0x98, new_rsp);
+    wr_u64(&mut ctx.0, 0x80, ms as u64);
+    wr_u64(&mut ctx.0, 0xF8, sleep_addr);
+    let eflags = rd_u64(&ctx.0, 0x44) as u32 & !0x100u32;
+    wr_u32(&mut ctx.0, 0x44, eflags);
+    let set = unsafe { SetThreadContext(hthread, ctx.0.as_ptr()) } != 0;
+    let mut rip2 = 0u64;
+    let mut rsp2 = 0u64;
+    let mut rcx2 = 0u64;
+    if set {
+        let mut ctx2 = Ctx([0u8; 1256]);
+        ctx2.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+        if unsafe { GetThreadContext(hthread, ctx2.0.as_mut_ptr()) } != 0 {
+            rip2 = rd_u64(&ctx2.0, 0xF8);
+            rsp2 = rd_u64(&ctx2.0, 0x98);
+            rcx2 = rd_u64(&ctx2.0, 0x80);
+        }
+    }
+    unsafe { CloseHandle(hthread); }
+    eprintln!("[RSLEEP] tid={tid} ms={ms} sleep=0x{sleep_addr:x} child_k32=0x{child_k32:x} own_k32=0x{own_k32:x} matched={matched} set={set} rip_after=0x{rip2:x} rcx_after=0x{rcx2:x} rsp_after=0x{rsp2:x}");
+    set
+}
+
 
 fn capture_probe(hproc: HANDLE, tid: u32, xgr_base: u64) {
     let hthread = unsafe { OpenThread(0x48, 0, tid) };
@@ -984,6 +2166,7 @@ struct MemoryStatusEx {
 extern "system" {
     fn K32GetProcessMemoryInfo(h: HANDLE, c: *mut ProcessMemoryCountersEx, cb: u32) -> i32;
     fn GlobalMemoryStatusEx(s: *mut MemoryStatusEx) -> i32;
+    fn VirtualQueryEx(h: HANDLE, addr: *const c_void, mbi: *mut Mbi, len: usize) -> usize;
 }
 
 fn capture_exit_extra(hproc: HANDLE, tid: u32, modules: &BTreeMap<u64, String>) {
