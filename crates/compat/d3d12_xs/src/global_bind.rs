@@ -21,6 +21,13 @@ const RANGE1_SIZE: usize = 24;
 const VERSION_1_1: u32 = 2;
 const RANGE_FLAG_VOLATILE: u32 = 0x1 | 0x2; // DESCRIPTORS_VOLATILE | DATA_VOLATILE
 const MAX_TIER1_HEAP: u32 = 1_000_000;
+const STATIC_SAMPLER_SIZE: usize = 52;
+const STATIC_SAMPLER_FILTER_LINEAR: u32 = 21;
+const STATIC_SAMPLER_ADDRESS_CLAMP: u32 = 3;
+const STATIC_SAMPLER_COMPARISON_ALWAYS: u32 = 8;
+const STATIC_SAMPLER_MAX_LOD: u32 = 0x7f7f_ffff;
+const STATIC_SAMPLER_VISIBILITY_PIXEL: u32 = 5;
+const NO_TABLE_INDEX: u32 = u32::MAX;
 
 pub const TAIL_RING: u32 = 8;
 pub const TAIL_SLOTS: u32 = TAIL_RING * TB_GLOBAL_TABLE_DESCRIPTORS as u32;
@@ -89,6 +96,8 @@ static PREV_CROOT: AtomicUsize = AtomicUsize::new(0);
 static PREV_GROOT: AtomicUsize = AtomicUsize::new(0);
 static LOG: AtomicUsize = AtomicUsize::new(0);
 static SKIP_LOG: AtomicUsize = AtomicUsize::new(0);
+static SAMPLER_LOG: AtomicUsize = AtomicUsize::new(0);
+static SAMPLER_DUP_LOG: AtomicUsize = AtomicUsize::new(0);
 
 fn once(n: usize) -> bool {
     LOG.fetch_add(1, Ordering::Relaxed) < n
@@ -172,6 +181,33 @@ pub fn append_plan(params: &[u8], flags: u32, ranges_ptr: u64) -> Option<(Vec<u8
     Some((v, idx))
 }
 
+fn static_sampler_env() -> Option<(u32, u32, u32)> {
+    let v = std::env::var("TOMBOX_ROOT_STATIC_SAMPLER").ok().filter(|s| !s.trim().is_empty())?;
+    let mut it = v.split(',');
+    let space = it.next()?.trim().parse().ok()?;
+    let reg = it.next()?.trim().parse().ok()?;
+    let visibility = match it.next() {
+        Some(s) => s.trim().parse().ok()?,
+        None => STATIC_SAMPLER_VISIBILITY_PIXEL,
+    };
+    Some((space, reg, visibility))
+}
+
+fn static_sampler_desc(space: u32, reg: u32, visibility: u32) -> [u8; STATIC_SAMPLER_SIZE] {
+    let mut d = [0u8; STATIC_SAMPLER_SIZE];
+    put32(&mut d, 0, STATIC_SAMPLER_FILTER_LINEAR);
+    put32(&mut d, 4, STATIC_SAMPLER_ADDRESS_CLAMP);
+    put32(&mut d, 8, STATIC_SAMPLER_ADDRESS_CLAMP);
+    put32(&mut d, 12, STATIC_SAMPLER_ADDRESS_CLAMP);
+    put32(&mut d, 20, 1);
+    put32(&mut d, 24, STATIC_SAMPLER_COMPARISON_ALWAYS);
+    put32(&mut d, 36, STATIC_SAMPLER_MAX_LOD);
+    put32(&mut d, 40, reg);
+    put32(&mut d, 44, space);
+    put32(&mut d, 48, visibility);
+    d
+}
+
 pub unsafe fn patch_root_signature(blob: *const u8, len: usize) -> Option<(Vec<u8>, u32)> {
     if !enabled() || blob.is_null() || len == 0 {
         return None;
@@ -214,11 +250,39 @@ pub unsafe fn patch_root_signature(blob: *const u8, len: usize) -> Option<(Vec<u
         if plan.is_none() && SKIP_LOG.fetch_add(1, Ordering::Relaxed) < 40 {
             record(M, TAG, &format!("root signature not given a TbGlobal table: already_patched={already_patched} params={n} cost={} flags={:#x}", crate::gds::root_cost(&params), u32_at(&vd, 40)));
         }
-        if !already_patched {
-        if let Some((np, idx)) = plan {
+        let sampler_array = static_sampler_env().and_then(|(space, reg, visibility)| {
+            let ns = u32_at(&vd, 24) as usize;
+            let sp = u64::from_le_bytes(vd[32..40].try_into().unwrap()) as *const u8;
+            let existing = if ns == 0 || sp.is_null() { Vec::new() } else { unsafe { core::slice::from_raw_parts(sp, ns * STATIC_SAMPLER_SIZE) }.to_vec() };
+            let duplicate = (0..ns).any(|i| {
+                let s = &existing[i * STATIC_SAMPLER_SIZE..];
+                u32_at(s, 40) == reg && u32_at(s, 44) == space
+            });
+            if duplicate {
+                if SAMPLER_DUP_LOG.fetch_add(1, Ordering::Relaxed) == 0 {
+                    record(M, TAG, &format!("root signature static sampler already present: space={space} reg={reg} (had {ns})"));
+                }
+                return None;
+            }
+            let mut array = existing;
+            array.extend_from_slice(&static_sampler_desc(space, reg, visibility));
+            if SAMPLER_LOG.fetch_add(1, Ordering::Relaxed) == 0 {
+                record(M, TAG, &format!("root signature static sampler appended: space={space} reg={reg} visibility={visibility} (had {ns})"));
+            }
+            Some(array)
+        });
+        if plan.is_some() || sampler_array.is_some() {
             let mut nd = vd.clone();
-            put32(&mut nd, 8, (n + 1) as u32);
-            put64(&mut nd, 16, np.as_ptr() as u64);
+            let mut idx = NO_TABLE_INDEX;
+            let np = plan.map(|(np, i)| { idx = i; np });
+            if let Some(np) = np.as_ref() {
+                put32(&mut nd, 8, (n + 1) as u32);
+                put64(&mut nd, 16, np.as_ptr() as u64);
+            }
+            if let Some(array) = sampler_array.as_ref() {
+                put32(&mut nd, 24, u32_at(&vd, 24) + 1);
+                put64(&mut nd, 32, array.as_ptr() as u64);
+            }
             let ser: unsafe extern "system" fn(*const u8, *mut *mut c_void, *mut *mut c_void) -> i32 = unsafe { core::mem::transmute(ser) };
             let (mut b, mut e): (*mut c_void, *mut c_void) = (core::ptr::null_mut(), core::ptr::null_mut());
             let hr = unsafe { ser(nd.as_ptr(), &mut b, &mut e) };
@@ -244,7 +308,6 @@ pub unsafe fn patch_root_signature(blob: *const u8, len: usize) -> Option<(Vec<u
                 }
             }
         }
-        }
     }
     let r: unsafe extern "system" fn(*mut c_void) -> u32 = unsafe { core::mem::transmute(vslot(d, 2)) };
     unsafe { r(d) };
@@ -252,7 +315,7 @@ pub unsafe fn patch_root_signature(blob: *const u8, len: usize) -> Option<(Vec<u
 }
 
 pub fn note_root_signature(rs: *mut c_void, idx: u32) {
-    if !rs.is_null() {
+    if !rs.is_null() && idx != NO_TABLE_INDEX {
         ROOTS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(rs as usize, idx);
     }
 }

@@ -1068,8 +1068,10 @@ pub unsafe fn submit_hook(queue: *mut c_void) {
                     record("d3d12_xs", "upload", &format!("submit-time upload list Close FAILED hr={hr:#010x}"));
                 } else {
                     let lists = [list];
+                    let bg = unsafe { crate::ecl_trace::before("upload_hook", up.queue, &[], &lists) };
                     note_upload_queue(up.queue, "the ExecuteCommandLists submit hook");
                     vcall!(up.queue, 10, fn(u32, *const *mut c_void) -> (), 1, lists.as_ptr());
+                    unsafe { crate::ecl_trace::after("upload_hook", up.queue, &lists, bg) };
                 }
                 up.fence_value += 1;
                 vcall!(up.queue, 14, fn(*mut c_void, u64) -> i32, up.fence, up.fence_value);
@@ -1670,6 +1672,18 @@ pub fn direct_queue() -> Option<*mut c_void> {
     DIRECT_QUEUES.lock().unwrap_or_else(|e| e.into_inner()).first().copied().map(|q| q as *mut c_void)
 }
 
+fn upload_submit_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*OFF.get_or_init(|| std::env::var("TOMBOX_UPLOAD_SUBMIT_OFF").map(|v| v == "1").unwrap_or(false)) {
+        return false;
+    }
+    static LOGGED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    if !LOGGED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        record("d3d12_xs", "upload", "upload pump submission disabled by TOMBOX_UPLOAD_SUBMIT_OFF");
+    }
+    true
+}
+
 /// Called once per `PresentX`, on the presenting thread, before the frame is copied out.
 pub unsafe fn pump(queue: *mut c_void) {
     let Some(_g) = UploadGuard::enter() else { return };
@@ -1852,14 +1866,18 @@ unsafe fn pump_inner(queue: *mut c_void) {
     ph.mark("recheck");
 
     if !staged.is_empty() {
-        record_uploads(up.alloc, up.list, &staged);
-        let hr = vcall!(up.list, 9, fn() -> i32);
-        if hr < 0 {
-            record("d3d12_xs", "upload", &format!("upload list Close FAILED hr={hr:#010x}"));
-        } else {
-            let lists = [up.list];
-            note_upload_queue(queue, "the PresentX pump");
-            vcall!(queue, 10, fn(u32, *const *mut c_void) -> (), 1, lists.as_ptr());
+        if !upload_submit_off() {
+            record_uploads(up.alloc, up.list, &staged);
+            let hr = vcall!(up.list, 9, fn() -> i32);
+            if hr < 0 {
+                record("d3d12_xs", "upload", &format!("upload list Close FAILED hr={hr:#010x}"));
+            } else {
+                let lists = [up.list];
+                let bg = unsafe { crate::ecl_trace::before("upload_pump", queue, &[], &lists) };
+                note_upload_queue(queue, "the PresentX pump");
+                vcall!(queue, 10, fn(u32, *const *mut c_void) -> (), 1, lists.as_ptr());
+                unsafe { crate::ecl_trace::after("upload_pump", queue, &lists, bg) };
+            }
         }
         up.fence_value += 1;
         vcall!(queue, 14, fn(*mut c_void, u64) -> i32, up.fence, up.fence_value);

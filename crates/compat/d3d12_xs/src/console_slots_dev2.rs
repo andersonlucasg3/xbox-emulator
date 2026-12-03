@@ -1,5 +1,7 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::VecDeque;
+use std::sync::Mutex;
 use compat_common::record;
 
 use crate::device_wrap::{real_device, Guid};
@@ -228,7 +230,12 @@ unsafe fn place_at(this: *mut c_void, va: u64, rdesc: *const u8, state: u32) -> 
 unsafe fn resolve(this: *mut c_void, va: u64, rdesc: *const u8, view: &mut [u8], at: BufferView, state: u32, what: &str) -> Option<usize> {
     let rd: [u8; 0x38] = unsafe { core::ptr::read_unaligned(rdesc as *const [u8; 0x38]) };
     let is_buffer = rd32(&rd, 0) == 1;
-    if let Target::Existing(res, off) = choose_target(crate::gpu_va::lookup_gpu(va), is_buffer) {
+    if va == 0 && crate::gpu_va::va0_no_reuse() {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        if once(&N, 1) {
+            record("d3d12_xs", what, "va 0: fresh placement (no reuse)");
+        }
+    } else if let Target::Existing(res, off) = choose_target(crate::gpu_va::lookup_gpu(va), is_buffer) {
         if !is_buffer || rebase_buffer_view(view, at, off) {
             return Some(res);
         }
@@ -267,6 +274,203 @@ unsafe fn null_view(this: *mut c_void, rdesc: *const u8, dest: usize, srv: bool)
     }
 }
 
+#[repr(C)]
+struct Mbi {
+    base: usize,
+    alloc_base: usize,
+    alloc_protect: u32,
+    partition: u16,
+    size: usize,
+    state: u32,
+    protect: u32,
+    ty: u32,
+}
+
+extern "system" {
+    fn VirtualQuery(addr: *const c_void, info: *mut Mbi, len: usize) -> usize;
+}
+
+const MEM_COMMIT: u32 = 0x1000;
+const MEM_IMAGE: u32 = 0x100_0000;
+const PAGE_READABLE: u32 = 0x02 | 0x04 | 0x08 | 0x20 | 0x40 | 0x80;
+const PAGE_EXECUTABLE: u32 = 0x10 | 0x20 | 0x40 | 0x80;
+const PAGE_GUARD: u32 = 0x100;
+const VTABLE_MIN: usize = 0x1_0000_0000;
+const VTABLE_MAX: usize = 0x0000_7fff_ffff_ffff;
+
+unsafe fn region(ptr: usize) -> Option<(usize, usize, u32, u32, u32)> {
+    let mut m: Mbi = unsafe { core::mem::zeroed() };
+    if unsafe { VirtualQuery(ptr as *const c_void, &mut m, core::mem::size_of::<Mbi>()) } == 0 {
+        return None;
+    }
+    Some((m.base, m.size, m.state, m.protect, m.ty))
+}
+
+unsafe fn readable(ptr: usize, len: usize) -> bool {
+    match unsafe { region(ptr) } {
+        Some((base, size, state, protect, _)) => state == MEM_COMMIT
+            && protect & PAGE_READABLE != 0
+            && protect & PAGE_GUARD == 0
+            && ptr >= base
+            && ptr.saturating_add(len) <= base.saturating_add(size),
+        None => false,
+    }
+}
+
+unsafe fn image(ptr: usize, len: usize, executable: bool) -> bool {
+    match unsafe { region(ptr) } {
+        Some((base, size, state, protect, ty)) => state == MEM_COMMIT
+            && ty == MEM_IMAGE
+            && protect & PAGE_GUARD == 0
+            && if executable { protect & PAGE_EXECUTABLE != 0 } else { protect & PAGE_READABLE != 0 && protect & PAGE_EXECUTABLE == 0 }
+            && ptr >= base
+            && ptr.saturating_add(len) <= base.saturating_add(size),
+        None => false,
+    }
+}
+
+unsafe fn code_pointer(ptr: usize) -> bool {
+    (VTABLE_MIN..=VTABLE_MAX).contains(&ptr) && unsafe { image(ptr, 1, true) }
+}
+
+unsafe fn resource_vtable(res: *mut c_void) -> Option<usize> {
+    if res.is_null() {
+        return None;
+    }
+    let ptr = res as usize;
+    if !unsafe { readable(ptr, 8) } {
+        return None;
+    }
+    let vtable = unsafe { core::ptr::read_unaligned(ptr as *const usize) };
+    if !(VTABLE_MIN..=VTABLE_MAX).contains(&vtable) || !unsafe { image(vtable, 24, false) } {
+        return None;
+    }
+    for i in 0..3 {
+        let f = unsafe { core::ptr::read_unaligned((vtable as *const usize).add(i)) };
+        if !unsafe { code_pointer(f) } {
+            return None;
+        }
+    }
+    Some(vtable)
+}
+
+unsafe fn resource_alive(res: *mut c_void) -> bool {
+    unsafe { resource_vtable(res) }.is_some()
+}
+
+fn trace_views() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TOMBOX_PLACED_VIEW_TRACE").is_some())
+}
+
+fn trace_view_desc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TOMBOX_PLACED_VIEW_DESC_TRACE").is_some())
+}
+
+fn view_desc_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("TOMBOX_VIEW_DESC_FIX").is_some())
+}
+
+static VIEW_DESC_HISTORY: Mutex<Option<VecDeque<String>>> = Mutex::new(None);
+static VIEW_DESC_LINES: AtomicUsize = AtomicUsize::new(0);
+const VIEW_DESC_HISTORY_CAP: usize = 24;
+
+fn view_desc_bytes_hex(view: &[u8]) -> String {
+    let mut s = String::with_capacity(view.len() * 2);
+    for b in view {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}
+
+unsafe fn note_view_desc(what: &str, view: &[u8], res: usize, rdesc: *const u8, va: u64, dest: usize) {
+    if !trace_view_desc() {
+        return;
+    }
+    extern "system" {
+        fn GetCurrentThreadId() -> u32;
+    }
+    let rdim = unsafe { core::ptr::read_unaligned(rdesc as *const u32) };
+    let rfmt = unsafe { core::ptr::read_unaligned(rdesc.add(0x20) as *const u32) };
+    let tid = unsafe { GetCurrentThreadId() };
+    let line = format!(
+        "view desc to the real device ({what}): format={} view_dim={} mapping={:#x} raw={} res={res:#x} res_dim={rdim} res_format={rfmt} dest={dest:#x} va={va:#x} tid={tid}",
+        rd32(view, 0), rd32(view, 4), rd32(view, 8), view_desc_bytes_hex(view)
+    );
+    if VIEW_DESC_LINES.fetch_add(1, Ordering::Relaxed) < VIEW_DESC_HISTORY_CAP {
+        record("d3d12_xs", "placed_view_desc", &line);
+    }
+    let mut guard = VIEW_DESC_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = guard.get_or_insert_with(|| VecDeque::with_capacity(VIEW_DESC_HISTORY_CAP));
+    if ring.len() == VIEW_DESC_HISTORY_CAP {
+        ring.pop_front();
+    }
+    ring.push_back(line);
+}
+
+pub fn dump_placed_view_descs(why: &str) {
+    if !trace_view_desc() {
+        return;
+    }
+    let lines: Vec<String> = {
+        let guard = VIEW_DESC_HISTORY.lock().unwrap_or_else(|e| e.into_inner());
+        guard.as_ref().map(|r| r.iter().cloned().collect()).unwrap_or_default()
+    };
+    if lines.is_empty() {
+        return;
+    }
+    record("d3d12_xs", "placed_view_desc", &format!("placed view desc history at {why}: the last {} of {} placed views, entries are the desc passed to the real device:", lines.len(), VIEW_DESC_LINES.load(Ordering::Relaxed)));
+    for line in lines {
+        record("d3d12_xs", "placed_view_desc", &line);
+    }
+}
+
+unsafe fn normalize_view_desc(what: &str, view: &mut [u8], rdesc: *const u8, srv: bool) -> bool {
+    if !view_desc_fix() {
+        return false;
+    }
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let mut changed = false;
+    if rd32(view, 8) != 0x1688 {
+        view[8..12].copy_from_slice(&0x1688u32.to_le_bytes());
+        changed = true;
+    }
+    let dim = rd32(view, 4);
+    if !(1..=8).contains(&dim) {
+        let rdim = unsafe { core::ptr::read_unaligned(rdesc as *const u32) };
+        let mapped = null_view_dimension(rdim, srv);
+        view[4..8].copy_from_slice(&mapped.to_le_bytes());
+        changed = true;
+    }
+    if changed && once(&N, 1) {
+        record("d3d12_xs", what, &format!("view desc normalized: format={} view_dim={} mapping={:#x} ({}; resource dim {})", rd32(view, 0), rd32(view, 4), rd32(view, 8), if srv { "srv" } else { "uav" }, unsafe { core::ptr::read_unaligned(rdesc as *const u32) }));
+    }
+    changed
+}
+
+unsafe fn trace_placed(what: &str, va: u64, res: usize) {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    if !trace_views() || !once(&N, 200) {
+        return;
+    }
+    let vtable = unsafe { resource_vtable(res as *mut c_void) }.unwrap_or(0);
+    let first = if unsafe { readable(res, 8) } { unsafe { core::ptr::read_unaligned(res as *const usize) } } else { 0 };
+    let hit = match crate::gpu_va::lookup_gpu(va) {
+        Some((e, off)) => format!("hit={:#x}+{off:#x} len={:#x} buffer={}", e.res, e.len, e.buffer),
+        None => "no-gpu-va-hit".to_string(),
+    };
+    record("d3d12_xs", what, &format!("placed-view trace va={va:#x} res={res:#x} first={first:#x} vtable={vtable:#x} {hit}"));
+}
+
+unsafe fn refuse_view(what: &str, va: u64, res: usize, logged: &AtomicUsize) {
+    if once(logged, 16) {
+        let first = if unsafe { readable(res, 8) } { unsafe { core::ptr::read_unaligned(res as *const usize) } } else { 0 };
+        record("d3d12_xs", what, &format!("refusing the view for va={va:#x}: the resource {res:#x} from the GPU-VA tables is not a live COM object (first qword {first:#x}); descriptor left null"));
+    }
+}
+
 pub fn placed_view_rule_breaks(flags: u32, srv: bool) -> Vec<&'static str> {
     let mut v = Vec::new();
     if flags & 1 != 0 { v.push("ALLOW_RENDER_TARGET"); }
@@ -286,6 +490,7 @@ fn note_rules(rdesc: *const u8, srv: bool, what: &str) {
 }
 
 unsafe extern "system" fn placed_srv_x(this: *mut c_void, rdesc: *const u8, desc: *const u8, dest: usize) {
+    static GUARDED: AtomicUsize = AtomicUsize::new(0);
     if desc.is_null() || rdesc.is_null() {
         unsafe { null_view(this, rdesc, dest, true) };
         return;
@@ -298,12 +503,22 @@ unsafe extern "system" fn placed_srv_x(this: *mut c_void, rdesc: *const u8, desc
         unsafe { null_view(this, rdesc, dest, true) };
         return;
     };
+    unsafe { trace_placed("CreatePlacedRawShaderResourceViewX", va, res) };
+    if !unsafe { resource_alive(res as *mut c_void) } {
+        unsafe { refuse_view("CreatePlacedRawShaderResourceViewX", va, res, &GUARDED) };
+        unsafe { null_view(this, rdesc, dest, true) };
+        return;
+    }
+    unsafe { normalize_view_desc("CreatePlacedRawShaderResourceViewX", &mut view, rdesc, true) };
+    unsafe { note_view_desc("CreatePlacedRawShaderResourceViewX", &view, res, rdesc, va, dest) };
     let real = unsafe { real_device(this) };
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *const u8, usize) = unsafe { core::mem::transmute(slot(real, DEV_CREATE_SRV)) };
     unsafe { f(real, res as *mut c_void, view.as_ptr(), dest) };
 }
 
 unsafe extern "system" fn placed_uav_x(this: *mut c_void, rdesc: *const u8, desc: *const u8, dest: usize) {
+    static GUARDED: AtomicUsize = AtomicUsize::new(0);
+    static GUARDED_COUNTER: AtomicUsize = AtomicUsize::new(0);
     if desc.is_null() || rdesc.is_null() {
         unsafe { null_view(this, rdesc, dest, false) };
         return;
@@ -317,12 +532,22 @@ unsafe extern "system" fn placed_uav_x(this: *mut c_void, rdesc: *const u8, desc
         unsafe { null_view(this, rdesc, dest, false) };
         return;
     };
+    unsafe { trace_placed("CreatePlacedUnorderedAccessViewX", va, res) };
+    if !unsafe { resource_alive(res as *mut c_void) } {
+        unsafe { refuse_view("CreatePlacedUnorderedAccessViewX", va, res, &GUARDED) };
+        unsafe { null_view(this, rdesc, dest, false) };
+        return;
+    }
     let counter = match counter_va {
         0 | u64::MAX => core::ptr::null_mut(),
         cva => match crate::gpu_va::lookup_gpu(cva) {
-            Some((e, off)) if e.buffer => {
+            Some((e, off)) if e.buffer && unsafe { resource_alive(e.res as *mut c_void) } => {
                 view[0x18..0x20].copy_from_slice(&off.to_le_bytes());
                 e.res as *mut c_void
+            }
+            Some((e, _)) if e.buffer => {
+                unsafe { refuse_view("CreatePlacedUnorderedAccessViewX", cva, e.res, &GUARDED_COUNTER) };
+                core::ptr::null_mut()
             }
             _ => {
                 record("d3d12_xs", "CreatePlacedUnorderedAccessViewX", &format!("counter va {cva:#x} is not inside a known buffer; view created without a counter"));
@@ -332,6 +557,8 @@ unsafe extern "system" fn placed_uav_x(this: *mut c_void, rdesc: *const u8, desc
     };
     let real = unsafe { real_device(this) };
     let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const u8, usize) = unsafe { core::mem::transmute(slot(real, DEV_CREATE_UAV)) };
+    unsafe { normalize_view_desc("CreatePlacedRawUnorderedAccessViewX", &mut view, rdesc, false) };
+    unsafe { note_view_desc("CreatePlacedRawUnorderedAccessViewX", &view, res, rdesc, va, dest) };
     unsafe { f(real, res as *mut c_void, counter, view.as_ptr(), dest) };
 }
 

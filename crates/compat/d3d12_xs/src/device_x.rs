@@ -478,6 +478,8 @@ pub unsafe extern "system" fn deserialize_gfx_pso_x(this: *mut c_void, state: *c
             let n = FAIL.fetch_add(1, Ordering::Relaxed);
             if n < 8 {
                 record("d3d12_xs", "DeserializeGraphicsPSO_X", &format!("rejected: {e} -> E_INVALIDARG"));
+                let caller = crate::cl_edition::caller_pc();
+                record("d3d12_xs", "DeserializeGraphicsPSO_X", &format!("rejected caller={}", crate::cl_edition::location(caller)));
             }
             if n < 3 {
                 record("d3d12_xs", "DeserializeGraphicsPSO_X", &format!("native parts:{}", describe_native_parts(&parts)));
@@ -553,6 +555,8 @@ pub unsafe extern "system" fn deserialize_compute_pso_x(this: *mut c_void, state
         Err(e) => {
             if once(&FAIL, 8) {
                 record("d3d12_xs", "DeserializeComputePSO_X", &format!("rejected: {e} -> E_INVALIDARG"));
+                let caller = crate::cl_edition::caller_pc();
+                record("d3d12_xs", "DeserializeComputePSO_X", &format!("rejected caller={}", crate::cl_edition::location(caller)));
             }
             dump_native_parts("compute", &parts);
             return E_INVALIDARG;

@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use compat_common::record;
 
-use crate::console_slots::{GRAPHICS_VA_HIGH_MASK, WBI_MODE_MARKER_OUT};
+use crate::console_slots::WBI_MODE_MARKER_OUT;
 use crate::device_wrap::Guid;
 use crate::gpu_wait::{self, Op};
 
@@ -149,7 +149,7 @@ pub enum Bop64 {
 }
 
 pub fn bop64_route(va: u64, flags: u32) -> Result<Bop64, &'static str> {
-    if va == 0 || va & GRAPHICS_VA_HIGH_MASK != 0 || va % 8 != 0 {
+    if crate::gpu_wait::graphics_va_invalid(va) || va % 8 != 0 {
         return Err("destination must be an 8-byte aligned graphics address");
     }
     Ok(if flags & BOP_FLAG_GPU_TIMESTAMP != 0 {
@@ -260,6 +260,69 @@ unsafe extern "system" fn cl_execute_indirect_bundle(this: *mut c_void, bundle: 
     }
     unsafe { crate::indirect_bundle::execute(this, bundle, bw.unwrap_or(0), offset, max_size, size_buf, size_off) };
 }
+
+unsafe extern "system" fn cl_wait64_gxdk2504(this: *mut c_void, va: u64, func: u32, value: u64, flags: u32) {
+    unsafe { wait_value(this, va, func, value, u64::MAX, flags, 8, "Wait64BitValueX (GXDK 2504 slot 74)") }
+}
+
+static DEPTH_BOUNDS_LOG: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn cl_depth_bounds(_this: *mut c_void, min: f32, max: f32) {
+    if once(&DEPTH_BOUNDS_LOG, 4) {
+        record("d3d12_xs", "cl_ext", &format!("SetDepthBoundsX(min={min}, max={max}) has no PC equivalent; the console depth-range clamp is not reproduced"));
+    }
+}
+
+macro_rules! slot_layout_dispatch {
+    ($(($dispatch:ident, $choose:ident, $log:ident, $slot:literal, $new:ident, $old:ident)),* $(,)?) => {
+        $(
+            static $log: AtomicUsize = AtomicUsize::new(0);
+
+            fn $choose(caller: usize) -> usize {
+                let layout = crate::cl_edition::runtime_layout();
+                let (target, what) = match layout {
+                    crate::cl_edition::ListLayout::Gxdk2504 => ($new as usize, stringify!($new)),
+                    crate::cl_edition::ListLayout::Gxdk2021 => ($old as usize, stringify!($old)),
+                };
+                if once(&$log, 4) {
+                    record("d3d12_xs", "cl_ext.layout", &format!("slot {} caller={} layout={layout:?} -> {what}", $slot, crate::cl_edition::location(caller)));
+                }
+                target
+            }
+
+            #[unsafe(naked)]
+            unsafe extern "system" fn $dispatch() {
+                core::arch::naked_asm!(
+                    "mov rax, [rsp]",
+                    "push rcx",
+                    "push rdx",
+                    "push r8",
+                    "push r9",
+                    "sub rsp, 0x28",
+                    "mov rcx, rax",
+                    "call {choose}",
+                    "mov r10, rax",
+                    "add rsp, 0x28",
+                    "pop r9",
+                    "pop r8",
+                    "pop rdx",
+                    "pop rcx",
+                    "jmp r10",
+                    choose = sym $choose,
+                );
+            }
+        )*
+    };
+}
+
+slot_layout_dispatch!(
+    (cl_slot70_dispatch, slot70_choose, SLOT70_LOG, 70, cl_depth_bounds, cl_write64_bottom_of_pipe),
+    (cl_slot71_dispatch, slot71_choose, SLOT71_LOG, 71, cl_write32_bottom_of_pipe, cl_wait32),
+    (cl_slot72_dispatch, slot72_choose, SLOT72_LOG, 72, cl_write64_bottom_of_pipe, cl_wait64),
+    (cl_slot73_dispatch, slot73_choose, SLOT73_LOG, 73, cl_wait32, cl_force_z_order),
+    (cl_slot74_dispatch, slot74_choose, SLOT74_LOG, 74, cl_wait64_gxdk2504, cl_execute_indirect_bundle),
+    (cl_slot75_dispatch, slot75_choose, SLOT75_LOG, 75, cl_force_z_order, cl_setup_ordered_append),
+);
 
 pub fn ordered_append_error(index: u32, gds_dword: u32, stage: u32, reserved: u32) -> Option<&'static str> {
     if index >= 8 {
@@ -573,12 +636,12 @@ unsafe extern "system" fn cl_set_compression_state(this: *mut c_void, res: *mut 
 pub fn plan() -> Vec<(usize, usize)> {
     vec![
         (CL_WRITE32_BOTTOM_OF_PIPE, cl_write32_bottom_of_pipe as usize),
-        (CL_WRITE64_BOTTOM_OF_PIPE, cl_write64_bottom_of_pipe as usize),
-        (CL_WAIT32, cl_wait32 as usize),
-        (CL_WAIT64, cl_wait64 as usize),
-        (CL_FORCE_Z_ORDER, cl_force_z_order as usize),
-        (CL_EXECUTE_INDIRECT_BUNDLE, cl_execute_indirect_bundle as usize),
-        (CL_SETUP_ORDERED_APPEND, cl_setup_ordered_append as usize),
+        (70, cl_slot70_dispatch as usize),
+        (71, cl_slot71_dispatch as usize),
+        (72, cl_slot72_dispatch as usize),
+        (73, cl_slot73_dispatch as usize),
+        (CL_EXECUTE_INDIRECT_BUNDLE, cl_slot74_dispatch as usize),
+        (CL_SETUP_ORDERED_APPEND, cl_slot75_dispatch as usize),
         (CL_WRITE_GDS, cl_write_gds as usize),
         (CL_READ_GDS, cl_read_gds as usize),
         (CL_SET_HI_STENCIL, cl_set_hi_stencil as usize),
@@ -612,7 +675,12 @@ mod tests {
             assert_ne!(vt[s].load(Ordering::Relaxed), 0);
         }
         assert_eq!(vt[CL_WRITE32_BOTTOM_OF_PIPE].load(Ordering::Relaxed), cl_write32_bottom_of_pipe as usize);
-        assert_eq!(vt[CL_WAIT64].load(Ordering::Relaxed), cl_wait64 as usize);
+        assert_eq!(vt[70].load(Ordering::Relaxed), cl_slot70_dispatch as usize);
+        assert_eq!(vt[71].load(Ordering::Relaxed), cl_slot71_dispatch as usize);
+        assert_eq!(vt[72].load(Ordering::Relaxed), cl_slot72_dispatch as usize);
+        assert_eq!(vt[73].load(Ordering::Relaxed), cl_slot73_dispatch as usize);
+        assert_eq!(vt[74].load(Ordering::Relaxed), cl_slot74_dispatch as usize);
+        assert_eq!(vt[75].load(Ordering::Relaxed), cl_slot75_dispatch as usize);
         assert_eq!(vt[81].load(Ordering::Relaxed), 0);
         assert_eq!(vt[78].load(Ordering::Relaxed), 0);
     }
@@ -862,7 +930,9 @@ mod tests {
         assert_eq!(bop64_route(0x1000, BOP_FLAG_SYSTEM_TIMESTAMP), Ok(Bop64::SystemTimestamp));
         assert!(bop64_route(0x1004, 0).is_err());
         assert!(bop64_route(0, 0).is_err());
-        assert!(bop64_route(0x100_0000_0000, 0).is_err());
+        assert_eq!(bop64_route(0x100_0000_0000, 0), Ok(Bop64::Value));
+        assert_eq!(bop64_route(0x29350ed0000, 0), Ok(Bop64::Value));
+        assert!(bop64_route(0x1_0000_0000_0000, 0).is_err());
     }
 
     #[test]

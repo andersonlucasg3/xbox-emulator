@@ -46,13 +46,17 @@ pub fn requested() -> bool {
     mode() != Mode::Off
 }
 
+fn never_removed() -> bool {
+    std::env::var("TOMBOX_NEVER_REMOVED").ok().as_deref() == Some("1")
+}
+
 static DEVICE: AtomicUsize = AtomicUsize::new(0);
 static DRED: AtomicUsize = AtomicUsize::new(0);
 static REPORTED: AtomicBool = AtomicBool::new(false);
 static REMOVED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_removal(hr: i32) -> bool {
-    matches!(hr as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
+    !never_removed() && matches!(hr as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0x887A_0020)
 }
 
 #[cfg(test)]
@@ -86,6 +90,9 @@ pub fn clear_removed_for_test() {
 }
 
 pub fn on_failure(hr: i32, site: &str) {
+    if never_removed() {
+        return;
+    }
     if is_removal(hr) {
         mark_removed();
         report_once(site, Some(hr));
@@ -93,6 +100,9 @@ pub fn on_failure(hr: i32, site: &str) {
 }
 
 pub fn report_once(site: &str, hr: Option<i32>) -> bool {
+    if never_removed() {
+        return false;
+    }
     mark_removed();
     let dev = DEVICE.load(Ordering::Acquire) as *mut c_void;
     if dev.is_null() || REPORTED.swap(true, Ordering::AcqRel) {
@@ -100,6 +110,7 @@ pub fn report_once(site: &str, hr: Option<i32>) -> bool {
     }
     let what = hr.map_or(String::new(), |h| format!(" returned {h:#010x} ({})", removed_reason_name(h)));
     record(M, "dred.removed", &format!("first device-removal sign: {site}{what}"));
+    unsafe { crate::debug_queue::note_removal() };
     unsafe { report(dev, DRED.load(Ordering::Acquire) as *mut c_void) };
     crate::hang_cap::dump_on_removal();
     schedule_exit(hr);
@@ -219,6 +230,10 @@ pub(crate) fn enable_now(m: Mode) -> bool {
 }
 
 pub fn watch(device: *mut c_void) -> bool {
+    if never_removed() {
+        record(M, "dred", "removal watch disabled by TOMBOX_NEVER_REMOVED");
+        return false;
+    }
     !device.is_null() && arm(device)
 }
 
@@ -233,6 +248,10 @@ fn arm(device: *mut c_void) -> bool {
         }
         DEVICE.store(device as usize, Ordering::Release);
         DRED.store(dred as usize, Ordering::Release);
+        if std::env::var("TOMBOX_IGNORE_REMOVAL_WATCH").ok().as_deref() == Some("1") {
+            record(M, "dred", "removal watch disabled by TOMBOX_IGNORE_REMOVAL_WATCH");
+            return true;
+        }
         let create_fence: unsafe extern "system" fn(*mut c_void, u64, u32, *const Guid, *mut *mut c_void) -> i32 = core::mem::transmute(slot(device, 36));
         let mut fence: *mut c_void = core::ptr::null_mut();
         let hr = create_fence(device, 0, 0, &IID_FENCE, &mut fence);

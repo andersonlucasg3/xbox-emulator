@@ -147,10 +147,16 @@ fn insert_into(levels: &mut Vec<BTreeMap<u64, Entry>>, e: Entry) {
 }
 
 fn find_in(levels: &[BTreeMap<u64, Entry>], a: u64) -> Option<(Entry, u64)> {
+    let skip_zero = va0_no_reuse();
     levels.iter()
-        .filter_map(|m| m.range(..=a).next_back().map(|(_, e)| *e).filter(|e| a < e.start.saturating_add(e.len)))
+        .filter_map(|m| m.range(..=a).next_back().map(|(_, e)| *e).filter(|e| a < e.start.saturating_add(e.len)).filter(|e| !(skip_zero && e.start == 0)))
         .min_by_key(|e| e.len)
         .map(|e| crate::placed_offset::true_entry(e, a))
+}
+
+pub fn va0_no_reuse() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOMBOX_VA0_NO_REUSE").map(|v| v.trim() == "1").unwrap_or(false))
 }
 
 pub fn insert(e: Entry) {
@@ -202,6 +208,13 @@ pub fn lookup_buffer(va: u64) -> Option<(Entry, u64)> {
 }
 
 pub fn lookup_gpu(va: u64) -> Option<(Entry, u64)> {
+    if va == 0 && va0_no_reuse() {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) == 0 {
+            compat_common::record("d3d12_xs", "gpu_va", "VA 0 is treated as an unset VA: lookups never match a placement (TOMBOX_VA0_NO_REUSE=1)");
+        }
+        return None;
+    }
     with(|t| find_in(&t.ranges, va))
 }
 

@@ -396,7 +396,8 @@ mod tests {
         assert_eq!(plan(false, 1, false, 0x1000, 0, 0, 0), Plan::Reject("pCommandList is not of type DIRECT."));
         assert_eq!(plan(false, 0, true, 0x1000, 0, 0, 0), Plan::Reject("64 bit value writes cannot be inserted into a closed command list."));
         assert!(matches!(plan(false, 0, false, 0x1004, 0, 0, 0), Plan::Reject(_)));
-        assert!(matches!(plan(false, 0, false, 0x100_0000_0000, 0, 0, 0), Plan::Reject(_)));
+        assert!(matches!(plan(false, 0, false, 0x1_0000_0000_0000, 0, 0, 0), Plan::Reject(_)));
+        assert!(matches!(plan(false, 0, false, 0x100_0000_0000, 0, 0, 0), Plan::Write { .. }));
         assert!(matches!(plan(false, 0, false, 0, 0, 0, 0), Plan::Reject(_)));
     }
 }

@@ -73,41 +73,72 @@ unsafe extern "system" fn release(this: *mut Computer) -> u32 {
 }
 
 unsafe extern "system" fn get_resource_layout(this: *mut Computer, out: *mut u8) -> i32 {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let log = N.fetch_add(1, Ordering::Relaxed) < 8;
     if out.is_null() {
+        if log {
+            record(M, "XGTextureAddressComputer::GetResourceLayout", &format!("out=null desc={:?} -> E_INVALIDARG", (*this).layout.desc));
+        }
         return E_INVALIDARG;
     }
     let b = core::slice::from_raw_parts_mut(out, LAYOUT_BYTES);
     (*this).layout.write(b);
+    if log {
+        record(M, "XGTextureAddressComputer::GetResourceLayout", &format!("out={out:p} desc={:?} -> S_OK", (*this).layout.desc));
+    }
     S_OK
 }
 
 unsafe extern "system" fn get_size(this: *mut Computer) -> u64 {
-    (*this).layout.resource_total()
+    let size = (*this).layout.resource_total();
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record(M, "XGTextureAddressComputer::GetSize", &format!("-> {size:#x}"));
+    }
+    size
 }
 
 unsafe extern "system" fn get_align(this: *mut Computer) -> u64 {
-    (*this).layout.resource_align()
+    let align = (*this).layout.resource_align();
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record(M, "XGTextureAddressComputer::GetAlign", &format!("-> {align:#x}"));
+    }
+    align
 }
 
 unsafe extern "system" fn get_mip_offset(this: *mut Computer, plane: u32, mip: u32) -> u64 {
-    if plane != 0 {
-        return 0;
+    let off = if plane != 0 { 0 } else { (*this).layout.mip_offset(mip) };
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record(M, "XGTextureAddressComputer::GetMipOffset", &format!("plane={plane} mip={mip} -> {off:#x}"));
     }
-    (*this).layout.mip_offset(mip)
+    off
 }
 
 unsafe extern "system" fn get_element_offset(this: *mut Computer, plane: u32, mip: u32, x: u64, y: u32, z: u32, sample: u32, bit: *mut u32) -> u64 {
     if !bit.is_null() {
         *bit = 0;
     }
-    if plane != 0 {
-        return u64::MAX;
+    let off = if plane != 0 {
+        u64::MAX
+    } else {
+        (*this).layout.sample_offset(mip, x, y as u64, z as u64, sample as u64).unwrap_or(u64::MAX)
+    };
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record(M, "XGTextureAddressComputer::GetElementOffset",
+            &format!("plane={plane} mip={mip} x={x} y={y} z={z} sample={sample} bit_null={} -> {off:#x}", bit.is_null()));
     }
-    (*this).layout.sample_offset(mip, x, y as u64, z as u64, sample as u64).unwrap_or(u64::MAX)
+    off
 }
 
-unsafe extern "system" fn get_texel_coordinate(_this: *mut Computer, _a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize) -> i32 {
-    record(M, "XGTextureAddressComputer::GetTexelCoordinate", "[native E_NOTIMPL]");
+unsafe extern "system" fn get_texel_coordinate(_this: *mut Computer, a: usize, b: usize, c: usize, d: usize, e: usize, f: usize) -> i32 {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record(M, "XGTextureAddressComputer::GetTexelCoordinate",
+            &format!("args=[{a:#x} {b:#x} {c:#x} {d:#x} {e:#x} {f:#x}] -> E_NOTIMPL"));
+    }
     E_NOTIMPL
 }
 
@@ -124,12 +155,23 @@ unsafe fn sub_rect(l: &Layout2D, plane: u32, sub: u32) -> Option<(u32, u32, u32,
 }
 
 unsafe extern "system" fn copy_into(this: *mut Computer, res: *mut u8, plane: u32, sub: u32, data: *const u8, row_pitch: u32, _slice_pitch: u32) -> i32 {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let log = N.fetch_add(1, Ordering::Relaxed) < 8;
     let l = &(*this).layout;
     let (mip, slice, w, h) = match sub_rect(l, plane, sub) {
         Some(v) => v,
-        None => return E_INVALIDARG,
+        None => {
+            if log {
+                record(M, "XGTextureAddressComputer::CopyInto", &format!("plane={plane} sub={sub} -> E_INVALIDARG"));
+            }
+            return E_INVALIDARG;
+        }
     };
     if res.is_null() || data.is_null() {
+        if log {
+            record(M, "XGTextureAddressComputer::CopyInto",
+                &format!("plane={plane} sub={sub} res_null={} data_null={} -> E_INVALIDARG", res.is_null(), data.is_null()));
+        }
         return E_INVALIDARG;
     }
     let bpe = l.bpe as usize;
@@ -141,16 +183,31 @@ unsafe extern "system" fn copy_into(this: *mut Computer, res: *mut u8, plane: u3
             }
         }
     }
+    if log {
+        record(M, "XGTextureAddressComputer::CopyInto",
+            &format!("plane={plane} sub={sub} mip={mip} slice={slice} {w}x{h} row_pitch={row_pitch} res={res:p} data={data:p} -> S_OK"));
+    }
     S_OK
 }
 
 unsafe extern "system" fn copy_from(this: *mut Computer, data: *mut u8, plane: u32, sub: u32, res: *const u8, row_pitch: u32, _slice_pitch: u32) -> i32 {
+    static N: AtomicU32 = AtomicU32::new(0);
+    let log = N.fetch_add(1, Ordering::Relaxed) < 8;
     let l = &(*this).layout;
     let (mip, slice, w, h) = match sub_rect(l, plane, sub) {
         Some(v) => v,
-        None => return E_INVALIDARG,
+        None => {
+            if log {
+                record(M, "XGTextureAddressComputer::CopyFrom", &format!("plane={plane} sub={sub} -> E_INVALIDARG"));
+            }
+            return E_INVALIDARG;
+        }
     };
     if res.is_null() || data.is_null() {
+        if log {
+            record(M, "XGTextureAddressComputer::CopyFrom",
+                &format!("plane={plane} sub={sub} data_null={} res_null={} -> E_INVALIDARG", data.is_null(), res.is_null()));
+        }
         return E_INVALIDARG;
     }
     let bpe = l.bpe as usize;
@@ -161,6 +218,10 @@ unsafe extern "system" fn copy_from(this: *mut Computer, data: *mut u8, plane: u
                 core::ptr::copy_nonoverlapping(res.add(o as usize), row.add(x as usize * bpe), bpe);
             }
         }
+    }
+    if log {
+        record(M, "XGTextureAddressComputer::CopyFrom",
+            &format!("plane={plane} sub={sub} mip={mip} slice={slice} {w}x{h} row_pitch={row_pitch} data={data:p} res={res:p} -> S_OK"));
     }
     S_OK
 }
@@ -235,8 +296,12 @@ unsafe extern "system" fn tiled(
     S_OK
 }
 
-unsafe extern "system" fn view_descriptor(_this: *mut Computer, _plane: u32, _out: *mut u8) -> i32 {
-    record(M, "XGTextureAddressComputer::GetTextureViewDescriptor", "[native E_NOTIMPL]");
+unsafe extern "system" fn view_descriptor(_this: *mut Computer, plane: u32, out: *mut u8) -> i32 {
+    static N: AtomicU32 = AtomicU32::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record(M, "XGTextureAddressComputer::GetTextureViewDescriptor",
+            &format!("plane={plane} out={out:p} -> E_NOTIMPL"));
+    }
     E_NOTIMPL
 }
 

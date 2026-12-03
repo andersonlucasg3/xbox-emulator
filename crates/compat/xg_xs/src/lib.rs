@@ -396,9 +396,45 @@ unsafe fn create_2d(d: &Tex2DDesc, out: *mut *mut c_void, who: &str) -> i32 {
         }
         Err(e) => {
             record(M, who, &format!("native {:#010x}: {} ({:?})", e.hr() as u32, e.why(), d));
+            if matches!(e, layout::Fail::Unsupported(_)) && std::env::var_os("TOMBOX_XG_COMPUTER_FALLBACK").is_some() {
+                if let Some(hr) = create_2d_fallback(d, out, who) {
+                    return hr;
+                }
+            }
             e.hr()
         }
     }
+}
+
+const FALLBACK_FORMATS: [u32; 10] = [10, 11, 12, 13, 16, 17, 28, 29, 30, 41];
+
+unsafe fn create_2d_fallback(d: &Tex2DDesc, out: *mut *mut c_void, who: &str) -> Option<i32> {
+    let bpp = formats::BITS_PER_PIXEL[(d.format & 0xff) as usize];
+    record(M, who, &format!("fallback attempt bpp={bpp} orig_format={}", d.format));
+    let mut cand = *d;
+    for f in FALLBACK_FORMATS {
+        if formats::BITS_PER_PIXEL[(f & 0xff) as usize] != bpp {
+            continue;
+        }
+        cand.format = f;
+        if let Ok(mut l) = layout::compute(&cand) {
+            l.desc = *d;
+            *out = computer::create(l);
+            record(M, who, &format!("fallback=format={f} bpp={bpp} same_bpp=true -> S_OK"));
+            return Some(S_OK);
+        }
+    }
+    for f in FALLBACK_FORMATS {
+        cand.format = f;
+        if let Ok(mut l) = layout::compute(&cand) {
+            l.desc = *d;
+            *out = computer::create(l);
+            record(M, who, &format!("fallback=format={f} bpp={bpp} bpp_mismatch=true orig_format={} -> S_OK", d.format));
+            return Some(S_OK);
+        }
+    }
+    record(M, who, &format!("fallback failed: no candidate computed for bpp={bpp} orig_format={}", d.format));
+    None
 }
 
 #[no_mangle]

@@ -133,11 +133,8 @@ unsafe extern "system" fn check_feature_support(
     let rvt = unsafe { real_vtbl(real) };
     let f: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> i32 =
         unsafe { core::mem::transmute(*rvt.add(13)) };
-    let hr = unsafe { f(real, feature, pdata, size) };
-    if hr == S_OK {
-        return S_OK;
-    }
-    if !pdata.is_null() && size > 0 && size <= 65536 {
+    let mut hr = unsafe { f(real, feature, pdata, size) };
+    if hr != S_OK && !pdata.is_null() && size > 0 && size <= 65536 {
         unsafe { core::ptr::write_bytes(pdata as *mut u8, 0, size as usize) };
         let mut try_size = size & !3; // 4-byte aligned
         while try_size >= 4 {
@@ -145,12 +142,31 @@ unsafe extern "system" fn check_feature_support(
             if hr2 == S_OK {
                 record("d3d12_xs", "CheckFeatureSupport",
                     &format!("feature={feature} xbox_size={size} -> PC size={try_size} S_OK"));
-                return S_OK;
+                hr = S_OK;
+                break;
             }
             try_size -= 4;
         }
     }
-    record("d3d12_xs", "CheckFeatureSupport", &format!("feature={feature} size={size} UNHANDLED hr={hr:#010x}"));
+    if hr != S_OK {
+        record("d3d12_xs", "CheckFeatureSupport", &format!("feature={feature} size={size} UNHANDLED hr={hr:#010x}"));
+    }
+    if hr == S_OK && feature == 27 && !pdata.is_null() && size >= 12 && std::env::var_os("TOMBOX_NO_DXR").is_some() {
+        let tier = unsafe { core::ptr::read_unaligned((pdata as *const u8).add(8) as *const u32) };
+        unsafe { core::ptr::write_unaligned((pdata as *mut u8).add(8) as *mut u32, 0) };
+        record("d3d12_xs", "CheckFeatureSupport", &format!("feature=27 RaytracingTier={tier} -> 0 forced (TOMBOX_NO_DXR)"));
+    }
+    static N: AtomicU32 = AtomicU32::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 64 {
+        let data = if hr == S_OK && !pdata.is_null() && size > 0 {
+            let b = unsafe { core::slice::from_raw_parts(pdata as *const u8, (size as usize).min(16)) };
+            b.iter().map(|x| format!("{x:02x}")).collect::<Vec<_>>().join("")
+        } else {
+            String::new()
+        };
+        record("d3d12_xs", "CheckFeatureSupport", &format!("call#{n} feature={feature} size={size} hr={hr:#010x} data={data}"));
+    }
     hr
 }
 
@@ -387,6 +403,12 @@ struct AllocInfo { size: u64, align: u64 }
 unsafe extern "system" fn get_resource_alloc_info(
     this: *mut DeviceWrapper, visible_mask: u32, num_descs: u32, pdescs: *const u32,
 ) -> AllocInfo {
+    unsafe { resource_alloc_info(this, visible_mask, num_descs, pdescs) }
+}
+
+unsafe fn resource_alloc_info(
+    this: *mut DeviceWrapper, visible_mask: u32, num_descs: u32, pdescs: *const u32,
+) -> AllocInfo {
     static N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, Ordering::Relaxed);
     let _ = (this, visible_mask);
@@ -482,6 +504,32 @@ unsafe extern "system" fn get_resource_alloc_info(
         record("d3d12_xs", "GetResourceAllocationInfo", &format!("COMPUTED size={:#x} align={:#x}", info.size, info.align));
     }
     let _ = (this, visible_mask);
+    info
+}
+
+unsafe extern "system" fn get_resource_alloc_info_x(
+    this: *mut DeviceWrapper, visible_mask: u32, num_descs: u32, pdescs: *const u32, extra: u64,
+) -> AllocInfo {
+    static N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static EXTRA: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, Ordering::Relaxed);
+    if n < 8 {
+        let desc = if pdescs.is_null() {
+            String::from("NULL")
+        } else {
+            let b = unsafe { core::slice::from_raw_parts(pdescs as *const u8, 0x40) };
+            b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+        };
+        record("d3d12_xs", "GetResourceAllocationInfoX",
+            &format!("call#{n} visibleMask={visible_mask} numDescs={num_descs} extra={extra:#x} pDescs={:#x} desc={desc}", pdescs as usize));
+    }
+    if EXTRA.fetch_add(1, Ordering::Relaxed) == 0 {
+        record("d3d12_xs", "GetResourceAllocationInfoX", "extra argument ignored, forwarding to the GetResourceAllocationInfo path");
+    }
+    let info = unsafe { resource_alloc_info(this, visible_mask, num_descs, pdescs) };
+    if n < 8 {
+        record("d3d12_xs", "GetResourceAllocationInfoX", &format!("call#{n} -> size={:#x} align={:#x}", info.size, info.align));
+    }
     info
 }
 
@@ -754,10 +802,30 @@ fwd!(f39, 39); fwd!(f40, 40); fwd!(f41, 41); fwd!(f42, 42); fwd!(f43, 43);
 // instead of reading past the vtable and crashing. Recognized Xbox methods are
 // intercepted individually (e.g. slot 48 = CreateCommandQueueX).
 static DEV_STUB_HITS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static DEV_STUB_EXE_BASE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
-unsafe extern "system" fn dev_stub() -> i32 {
-    DEV_STUB_HITS.fetch_add(1, Ordering::Relaxed);
+unsafe extern "system" fn dev_stub_probe(caller: usize) -> i32 {
+    if DEV_STUB_HITS.fetch_add(1, Ordering::Relaxed) < 8 {
+        if DEV_STUB_EXE_BASE.load(Ordering::Relaxed) == 0 {
+            extern "system" { fn GetModuleHandleW(n: *const u16) -> *mut c_void; }
+            DEV_STUB_EXE_BASE.store(unsafe { GetModuleHandleW(core::ptr::null()) } as usize, Ordering::Relaxed);
+        }
+        let base = DEV_STUB_EXE_BASE.load(Ordering::Relaxed);
+        record("d3d12_xs", "dev_stub", &format!("caller={:#x}", caller.wrapping_sub(base)));
+    }
     0x8000_4001u32 as i32
+}
+
+#[unsafe(naked)]
+unsafe extern "system" fn dev_stub() -> i32 {
+    core::arch::naked_asm!(
+        "push rdx",
+        "mov rcx, [rsp + 8]",
+        "call {p}",
+        "pop rdx",
+        "ret",
+        p = sym dev_stub_probe,
+    );
 }
 
 /// Xbox graphics-PSO create (device slot 60).
@@ -911,6 +979,12 @@ unsafe extern "system" fn create_gfx_pso_x(
     crate::cbv_copy::after_gfx_pso(hr, pdesc, ppv)
 }
 
+pub(crate) unsafe extern "system" fn slot57_native_gfx(
+    this: *mut DeviceWrapper, desc: *const u8, riid: *const Guid, ppv: *mut *mut c_void,
+) -> i32 {
+    unsafe { create_gfx_pso_x(this, desc, 0, core::ptr::null(), riid, ppv) }
+}
+
 pub(crate) unsafe fn replay_create(wrapper: *mut c_void, gfx: bool, desc: *const u8, riid: *const Guid, out: *mut usize) -> i32 {
     let this = wrapper as *mut DeviceWrapper;
     let ppv = out as *mut *mut c_void;
@@ -1007,7 +1081,15 @@ unsafe extern "system" fn create_gfx_pso_sync(
         crate::shader_xlat::no_link()
     };
     let link = |off: usize| if off == feeder { ps_link.clone() } else { crate::shader_xlat::no_link() };
+    let root_data: Option<Vec<u8>> = {
+        let root = rd(&desc, 0) as *mut c_void;
+        if root.is_null() { None } else { unsafe { crate::console_slots_mesh::root_data(root) } }
+    };
     for &(stage, off) in stages.iter().filter(|&&(_, o)| present(o)).skip(1) {
+        let blob = unsafe { core::slice::from_raw_parts(rd(&desc, off) as *const u8, rd(&desc, off + 8) as usize) };
+        if root_data.is_some() && crate::shader_xlat::needs_external_root_data(blob) {
+            continue;
+        }
         unsafe { crate::shader_xlat::prefetch(rd(&desc, off) as *const u8, rd(&desc, off + 8) as usize, stage_rtfmt(stage, &desc), &link(off)) };
     }
     for (stage, off) in stages {
@@ -1016,8 +1098,49 @@ unsafe extern "system" fn create_gfx_pso_sync(
             continue;
         }
         let rtfmt = stage_rtfmt(stage, &desc);
-        match crate::frame_ev::time(crate::frame_ev::XLAT, || unsafe { crate::shader_xlat::translate_for_targets(p, n, rtfmt, &link(off)) }) {
+        let blob = unsafe { core::slice::from_raw_parts(p, n) };
+        let external = root_data.is_some() && crate::shader_xlat::needs_external_root_data(blob);
+        if external {
+            static ROOTLOG: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if ROOTLOG.fetch_add(1, Ordering::Relaxed) == 0 {
+                if let Some(rd) = root_data.as_deref() {
+                    match tombox_xshader::parse_root_signature(rd) {
+                        Ok(rs) => {
+                            let mut t = format!("version={} flags={:#x} static={} body={}B", rs.version, rs.flags, rs.num_static_samplers, rd.len());
+                            for (i, param) in rs.params.iter().enumerate() {
+                                match &param.kind {
+                                    tombox_xshader::meta::RootParamKind::Table(ranges) => for r in ranges {
+                                        t.push_str(&format!(" p{i}(vis{}) table type={} space={} base={} num={} off={}", param.visibility, r.range_type, r.space, r.base_register, r.num, r.offset_in_table));
+                                    },
+                                    tombox_xshader::meta::RootParamKind::Constants { register, space, num32 } => t.push_str(&format!(" p{i}(vis{}) cb space={space} base={register} n={num32}", param.visibility)),
+                                    tombox_xshader::meta::RootParamKind::Descriptor { kind, register, space } => t.push_str(&format!(" p{i}(vis{}) desc kind={kind} space={space} base={register}", param.visibility)),
+                                }
+                            }
+                            for s in &rs.static_samplers {
+                                t.push_str(&format!(" static space={} base={} vis={}", s.space, s.register, s.visibility));
+                            }
+                            record("d3d12_xs", "CreateGraphicsPSO_X", &format!("external root signature: {t}"));
+                        }
+                        Err(e) => record("d3d12_xs", "CreateGraphicsPSO_X", &format!("external root signature does not parse ({e}), {} bytes: {:02x?}", rd.len(), &rd[..rd.len().min(32)])),
+                    }
+                }
+            }
+        }
+        let translated = crate::frame_ev::time(crate::frame_ev::XLAT, || {
+            if external {
+                crate::shader_xlat::translate_mesh_with_root(blob, root_data.as_deref().unwrap_or(&[]), &link(off))
+            } else {
+                unsafe { crate::shader_xlat::translate_for_targets(p, n, rtfmt, &link(off)) }
+            }
+        });
+        match translated {
             Ok(code) => {
+                if external {
+                    static EXT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+                    if EXT.fetch_add(1, Ordering::Relaxed) < 4 {
+                        record("d3d12_xs", "CreateGraphicsPSO_X", &format!("{stage}: translated with the PSO root signature data ({} B; the blob carries no RTS0)", root_data.as_ref().map_or(0, |b| b.len())));
+                    }
+                }
                 let code = if stage == "PS" {
                     ps_origin = crate::pso_ext::ps::origin_from_blob(p, n, rtfmt, ps_opts.unwrap_or_default());
                     match (ps_opts, &ps_origin) {
@@ -1855,6 +1978,17 @@ unsafe extern "system" fn create_compute_pso_x(
     crate::cbv_copy::after_compute_pso(hr, pdesc, ppv)
 }
 
+fn placeholder_compute_shader() -> Option<&'static [u8]> {
+    static V: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    V.get_or_init(|| match tombox_xshader::dxc::compile("[numthreads(1, 1, 1)] void main() {}", "cs_6_0") {
+        Ok(v) => Some(v),
+        Err(e) => {
+            record("d3d12_xs", "CreateComputePSO_X", &format!("placeholder compute shader does not compile ({e}); untranslatable compute shaders still fail"));
+            None
+        }
+    }).as_deref()
+}
+
 unsafe extern "system" fn create_compute_pso_sync(
     this: *mut DeviceWrapper, pdesc: *const u8, _num_ext: u32, _pext: *const u8,
     riid: *const Guid, ppv: *mut *mut c_void,
@@ -1877,6 +2011,32 @@ unsafe extern "system" fn create_compute_pso_sync(
     let code = match crate::frame_ev::time(crate::frame_ev::XLAT, || unsafe { crate::shader_xlat::translate(p, n) }) {
         Ok(c) => c,
         Err(e) => {
+            let src = if p.is_null() || n == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(p, n) } };
+            let h = crate::device_x::fnv64(src);
+            if std::env::var_os("TOMBOX_CSO_PLACEHOLDER").is_some() {
+                static LOGGED: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<u64>>> = std::sync::OnceLock::new();
+                let first = LOGGED.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new())).lock().unwrap_or_else(|e| e.into_inner()).insert(h);
+                if first {
+                    record("d3d12_xs", "CreateComputePSO_X",
+                        &format!("untranslatable compute shader {h:016x} -> placeholder ({})", e.lines().next().unwrap_or("")));
+                }
+                if let Some(cs) = placeholder_compute_shader() {
+                    let mut pd = desc.clone();
+                    pd[8..16].copy_from_slice(&(cs.as_ptr() as u64).to_le_bytes());
+                    pd[16..24].copy_from_slice(&(cs.len() as u64).to_le_bytes());
+                    let f: unsafe extern "system" fn(*mut c_void, *const u8, *const Guid, *mut *mut c_void) -> i32 =
+                        unsafe { core::mem::transmute(*real_vtbl(real).add(11)) };
+                    let mut out: *mut c_void = core::ptr::null_mut();
+                    let hr = unsafe { f(real, pd.as_ptr(), riid, &mut out) };
+                    if hr == S_OK && !out.is_null() && !ppv.is_null() {
+                        unsafe { *ppv = out };
+                        crate::dred_marks::note(out, unsafe { crate::dred_marks::compute_hashes(pdesc) }, true);
+                        record("d3d12_xs", "CreateComputePSO_X", &format!("placeholder compute PSO created for untranslatable shader {h:016x}"));
+                        return S_OK;
+                    }
+                    record("d3d12_xs", "CreateComputePSO_X", &format!("placeholder compute PSO for {h:016x} failed hr={hr:#010x}"));
+                }
+            }
             if FAIL.fetch_add(1, Ordering::Relaxed) < 6 {
                 record("d3d12_xs", "CreateComputePSO_X",
                     &format!("untranslatable compute shader -> E_FAIL ({})", e.lines().next().unwrap_or("")));
@@ -1918,6 +2078,25 @@ unsafe extern "system" fn create_compute_pso_sync(
         record("d3d12_xs", "global_bind", &format!("failed compute PSO root {:#x}: TbGlobal param {:?}", rs as usize, crate::global_bind::root_index(rs)));
     }
     hr
+}
+
+pub(crate) unsafe fn create_compute_pso_from_container(
+    this: *mut DeviceWrapper, root: u64, container_ptr: *const u8, container_len: usize,
+    riid: *const Guid, ppv: *mut *mut c_void,
+) -> i32 {
+    let mut desc = [0u8; 0x38];
+    desc[0..8].copy_from_slice(&root.to_le_bytes());
+    desc[8..16].copy_from_slice(&(container_ptr as u64).to_le_bytes());
+    desc[16..24].copy_from_slice(&(container_len as u64).to_le_bytes());
+    let hr = unsafe { create_compute_pso_sync(this, desc.as_ptr(), 0, core::ptr::null(), riid, ppv) };
+    crate::cbv_copy::after_compute_pso(hr, desc.as_ptr(), ppv)
+}
+
+pub(crate) unsafe fn create_gfx_pso_from_native_desc(
+    this: *mut DeviceWrapper, desc: *const u8, riid: *const Guid, ppv: *mut *mut c_void,
+) -> i32 {
+    let hr = unsafe { create_gfx_pso_sync(this, desc, 0, core::ptr::null(), riid, ppv) };
+    crate::cbv_copy::after_gfx_pso(hr, desc, ppv)
 }
 
 #[repr(C)]
@@ -2285,8 +2464,17 @@ pub(crate) fn vtable() -> *const usize {
         v[52] = crate::device_x::set_debug_flags_x as usize;
         v[56] = crate::device_x::serialize_pso_release_x as usize;
         v[57] = crate::device_x::deserialize_gfx_pso_x as usize;
+        if std::env::var_os("TOMBOX_SLOT57_AS_GFX").is_some() {
+            v[57] = slot57_native_gfx as usize;
+            record("d3d12_xs", "slots", "slot 57 -> native graphics PSO create (diagnostic)");
+        }
         v[66] = crate::device_x::serialize_pso_release_x as usize;
         v[67] = crate::device_x::deserialize_compute_pso_x as usize;
+        if std::env::var_os("TOMBOX_NATIVE_PSO").is_some() {
+            v[57] = crate::native_pso::deserialize_gfx as usize;
+            v[67] = crate::native_pso::deserialize_compute as usize;
+            record("d3d12_xs", "slots", "device slots 57/67 -> native graphics/compute PSO deserialize (diagnostic)");
+        }
         v[74] = crate::device_x::register_page_pool_x as usize;
         v[75] = crate::device_x::unregister_page_pool_x as usize;
         v[87] = crate::device_x::device87_release_x as usize;
@@ -2308,14 +2496,360 @@ pub(crate) fn vtable() -> *const usize {
         crate::cbv_raw::hook_device(&mut v);
         crate::pso_lib::hook_device(&mut v);
         crate::cl_edition::install_device(&mut v);
+        v[108] = get_resource_alloc_info_x as usize;
+        record("d3d12_xs", "slots", "device slot 108 -> GetResourceAllocationInfoX (diagnostic)");
         ROOT_SIG_FWD.store(v[16], Ordering::Relaxed);
         v[16] = create_root_signature as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
 
+fn patch_tolerate_null_output() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_TOLERATE_NULL_OUTPUT").is_none()
+        || std::env::var_os("TOMBOX_TOLERATE_NULL_SIBLING").is_some()
+    {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualAlloc(addr: *mut c_void, size: usize, typ: u32, protect: u32) -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let handler = base + 0xb5a5d0usize;
+        let back = base + 0xb5a5d8usize;
+        let want = [0x41u8, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+        let got = unsafe { core::ptr::read_unaligned(handler as *const [u8; 8]) };
+        if got != want {
+            record("d3d12_xs", "diag.patch", &format!("tolerate null output: EXE+0xb5a5d0 bytes={got:02x?} (want {want:02x?}), left as is"));
+            return;
+        }
+        let e_lfanew = unsafe { core::ptr::read_unaligned((base + 0x3cusize) as *const u32) } as usize;
+        let size_of_image = unsafe { core::ptr::read_unaligned((base + e_lfanew + 0x50usize) as *const u32) } as usize;
+        let up = (base + size_of_image + 0xffff) & !0xffffusize;
+        let down = (base & !0xffffusize).wrapping_sub(0x10000);
+        let mut cave = 0usize;
+        'cand: for i in 0..64usize {
+            for cand in [up + i * 0x10000, down - i * 0x10000] {
+                let rel = (cand as i64) - ((handler as i64) + 5);
+                if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
+                    continue;
+                }
+                if !unsafe { VirtualAlloc(cand as *mut c_void, 0x1000, 0x3000, 0x40) }.is_null() {
+                    cave = cand;
+                    break 'cand;
+                }
+            }
+        }
+        if cave == 0 {
+            let any = unsafe { VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 0x40) } as usize;
+            let rel = (any as i64) - ((handler as i64) + 5);
+            if any != 0 && rel >= i32::MIN as i64 && rel <= i32::MAX as i64 {
+                cave = any;
+            } else {
+                record("d3d12_xs", "diag.patch", &format!("tolerate null output: no code cave within rel32 of EXE+0xb5a5d0 (base={base:#x} size={size_of_image:#x} fallback={any:#x}), patch aborted"));
+                return;
+            }
+        }
+        let mut stub = [0u8; 24];
+        stub[0..3].copy_from_slice(&[0x48, 0x8B, 0x01]);
+        stub[3..6].copy_from_slice(&[0x48, 0x85, 0xC0]);
+        stub[6] = 0x74;
+        stub[7] = 0x0d;
+        stub[8..16].copy_from_slice(&want);
+        stub[16] = 0xe9;
+        let back_rel = ((back as i64) - ((cave as i64) + 0x15)) as i32;
+        stub[17..21].copy_from_slice(&back_rel.to_le_bytes());
+        stub[21..24].copy_from_slice(&[0x31, 0xC0, 0xC3]);
+        unsafe { core::ptr::copy_nonoverlapping(stub.as_ptr(), cave as *mut u8, stub.len()) };
+        let cave_bytes = unsafe { core::ptr::read_unaligned(cave as *const [u8; 24]) };
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(handler as *mut c_void, 8, 0x40, &mut old_protect) } == 0 {
+            record("d3d12_xs", "diag.patch", &format!("tolerate null output: EXE+0xb5a5d0 VirtualProtect failed (cave {cave:#x})"));
+            return;
+        }
+        let mut patch = [0x90u8; 8];
+        patch[0] = 0xe9;
+        let rel = ((cave as i64) - ((handler as i64) + 5)) as i32;
+        patch[1..5].copy_from_slice(&rel.to_le_bytes());
+        unsafe { core::ptr::write_unaligned(handler as *mut [u8; 8], patch) };
+        unsafe { FlushInstructionCache(GetCurrentProcess(), handler as *const c_void, 8) };
+        let mut tmp = 0u32;
+        unsafe { VirtualProtect(handler as *mut c_void, 8, old_protect, &mut tmp) };
+        let patched = unsafe { core::ptr::read_unaligned(handler as *const [u8; 8]) };
+        record("d3d12_xs", "diag.patch", &format!("tolerate null output: EXE+0xb5a5d0 -> cave {cave:#x} (rel {rel:#x}, back {back_rel:#x}) stub={cave_bytes:02x?} patch={patched:02x?} protect {old_protect:#x} restored"));
+    });
+}
+
+fn patch_tolerate_null_sibling() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_TOLERATE_NULL_SIBLING").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualAlloc(addr: *mut c_void, size: usize, typ: u32, protect: u32) -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let handler = base + 0xb5a5d0usize;
+        let back = base + 0xb5a5d8usize;
+        let want = [0x41u8, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54];
+        let got = unsafe { core::ptr::read_unaligned(handler as *const [u8; 8]) };
+        if got != want {
+            record("d3d12_xs", "diag.patch", &format!("tolerate null sibling: EXE+0xb5a5d0 bytes={got:02x?} (want {want:02x?}), left as is"));
+            return;
+        }
+        let e_lfanew = unsafe { core::ptr::read_unaligned((base + 0x3cusize) as *const u32) } as usize;
+        let size_of_image = unsafe { core::ptr::read_unaligned((base + e_lfanew + 0x50usize) as *const u32) } as usize;
+        let up = (base + size_of_image + 0xffff) & !0xffffusize;
+        let down = (base & !0xffffusize).wrapping_sub(0x10000);
+        let mut cave = 0usize;
+        'cand: for i in 0..64usize {
+            for cand in [up + i * 0x10000, down - i * 0x10000] {
+                let rel = (cand as i64) - ((handler as i64) + 5);
+                if rel < i32::MIN as i64 || rel > i32::MAX as i64 {
+                    continue;
+                }
+                if !unsafe { VirtualAlloc(cand as *mut c_void, 0x1000, 0x3000, 0x40) }.is_null() {
+                    cave = cand;
+                    break 'cand;
+                }
+            }
+        }
+        if cave == 0 {
+            let any = unsafe { VirtualAlloc(core::ptr::null_mut(), 0x1000, 0x3000, 0x40) } as usize;
+            let rel = (any as i64) - ((handler as i64) + 5);
+            if any != 0 && rel >= i32::MIN as i64 && rel <= i32::MAX as i64 {
+                cave = any;
+            } else {
+                record("d3d12_xs", "diag.patch", &format!("tolerate null sibling: no code cave within rel32 of EXE+0xb5a5d0 (base={base:#x} size={size_of_image:#x} fallback={any:#x}), patch aborted"));
+                return;
+            }
+        }
+        let mut stub = [0u8; 26];
+        stub[0..3].copy_from_slice(&[0x48, 0x8B, 0x01]);
+        stub[3..6].copy_from_slice(&[0x48, 0x85, 0xC0]);
+        stub[6] = 0x74;
+        stub[7] = 0x0d;
+        stub[8..16].copy_from_slice(&want);
+        stub[16] = 0xe9;
+        let back_rel = ((back as i64) - ((cave as i64) + 0x15)) as i32;
+        stub[17..21].copy_from_slice(&back_rel.to_le_bytes());
+        stub[21..25].copy_from_slice(&[0x48, 0x8B, 0x41, 0x08]);
+        stub[25] = 0xC3;
+        unsafe { core::ptr::copy_nonoverlapping(stub.as_ptr(), cave as *mut u8, stub.len()) };
+        let cave_bytes = unsafe { core::ptr::read_unaligned(cave as *const [u8; 26]) };
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(handler as *mut c_void, 8, 0x40, &mut old_protect) } == 0 {
+            record("d3d12_xs", "diag.patch", &format!("tolerate null sibling: EXE+0xb5a5d0 VirtualProtect failed (cave {cave:#x})"));
+            return;
+        }
+        let mut patch = [0x90u8; 8];
+        patch[0] = 0xe9;
+        let rel = ((cave as i64) - ((handler as i64) + 5)) as i32;
+        patch[1..5].copy_from_slice(&rel.to_le_bytes());
+        unsafe { core::ptr::write_unaligned(handler as *mut [u8; 8], patch) };
+        unsafe { FlushInstructionCache(GetCurrentProcess(), handler as *const c_void, 8) };
+        let mut tmp = 0u32;
+        unsafe { VirtualProtect(handler as *mut c_void, 8, old_protect, &mut tmp) };
+        let patched = unsafe { core::ptr::read_unaligned(handler as *const [u8; 8]) };
+        record("d3d12_xs", "diag.patch", &format!("tolerate null sibling: EXE+0xb5a5d0 -> cave {cave:#x} (rel {rel:#x}, back {back_rel:#x}) stub={cave_bytes:02x?} patch={patched:02x?} protect {old_protect:#x} restored"));
+    });
+}
+
+fn patch_heap_asserts() {
+    patch_tolerate_null_sibling();
+    patch_tolerate_null_output();
+    patch_skip_video_init();
+    patch_skip_module_getter();
+    patch_skip_bink_init();
+    patch_skip_shader_db_check();
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_PATCH_HEAP_ASSERTS").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        for rva in [0x1cf336cu64, 0x247af2du64] {
+            let addr = (base + rva as usize) as *mut u8;
+            let old_byte = unsafe { core::ptr::read_unaligned(addr) };
+            if old_byte != 0xCC {
+                record("d3d12_xs", "heap_assert_patch", &format!("base={base:#x} rva={rva:#x} addr={:#x} byte={old_byte:#04x} (not 0xCC, left as is)", addr as usize));
+                continue;
+            }
+            let mut old_protect = 0u32;
+            if unsafe { VirtualProtect(addr as *mut c_void, 1, 0x40, &mut old_protect) } == 0 {
+                record("d3d12_xs", "heap_assert_patch", &format!("base={base:#x} rva={rva:#x} addr={:#x} VirtualProtect failed", addr as usize));
+                continue;
+            }
+            unsafe { core::ptr::write_unaligned(addr, 0x90u8) };
+            unsafe { FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 1) };
+            let mut tmp = 0u32;
+            unsafe { VirtualProtect(addr as *mut c_void, 1, old_protect, &mut tmp) };
+            record("d3d12_xs", "heap_assert_patch", &format!("base={base:#x} rva={rva:#x} addr={:#x} byte={old_byte:#04x} -> {:02x} (protect {old_protect:#x} restored)", addr as usize, unsafe { core::ptr::read_unaligned(addr) }));
+        }
+    });
+}
+
+fn patch_skip_video_init() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_SKIP_VIDEO_INIT").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let rva = 0x21b8ba4usize;
+        let addr = base + rva;
+        let bytes = unsafe { core::ptr::read_unaligned(addr as *const [u8; 5]) };
+        let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let call_target = (addr as isize + 5 + rel as isize) as usize;
+        let want_target = base + 0x577f500usize;
+        if bytes[0] != 0xE8 || call_target != want_target {
+            record("d3d12_xs", "diag.patch", &format!("skip video init: EXE+0x21b8ba4 old={:02x?} call_target={call_target:#x} (want E8 -> {want_target:#x}, left as is)", bytes));
+            return;
+        }
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(addr as *mut c_void, 5, 0x40, &mut old_protect) } == 0 {
+            record("d3d12_xs", "diag.patch", &format!("skip video init: EXE+0x21b8ba4 VirtualProtect failed (old={:02x?})", bytes));
+            return;
+        }
+        unsafe { core::ptr::write_unaligned(addr as *mut [u8; 5], [0x90u8; 5]) };
+        unsafe { FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 5) };
+        let mut tmp = 0u32;
+        unsafe { VirtualProtect(addr as *mut c_void, 5, old_protect, &mut tmp) };
+        record("d3d12_xs", "diag.patch", &format!("skip video init: EXE+0x21b8ba4 E8.. -> 5xNOP (old={:02x?})", bytes));
+    });
+}
+
+fn patch_skip_module_getter() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_SKIP_MODULE_GETTER").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let rva = 0x15e3d04usize;
+        let addr = base + rva;
+        let bytes = unsafe { core::ptr::read_unaligned(addr as *const [u8; 5]) };
+        let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let call_target = (addr as isize + 5 + rel as isize) as usize;
+        let want_target = base + 0x5e50dd0usize;
+        if bytes[0] != 0xE8 || call_target != want_target {
+            record("d3d12_xs", "diag.patch", &format!("skip module getter: EXE+0x15e3d04 old={:02x?} call_target={call_target:#x} (want E8 -> {want_target:#x}, left as is)", bytes));
+            return;
+        }
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(addr as *mut c_void, 5, 0x40, &mut old_protect) } == 0 {
+            record("d3d12_xs", "diag.patch", &format!("skip module getter: EXE+0x15e3d04 VirtualProtect failed (old={:02x?})", bytes));
+            return;
+        }
+        unsafe { core::ptr::write_unaligned(addr as *mut [u8; 5], [0x90u8; 5]) };
+        let mut tmp = 0u32;
+        unsafe { VirtualProtect(addr as *mut c_void, 5, old_protect, &mut tmp) };
+        unsafe { FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 5) };
+        record("d3d12_xs", "diag.patch", &format!("skip module getter: EXE+0x15e3d04 -> 5xNOP (old={:02x?})", bytes));
+    });
+}
+
+fn patch_skip_shader_db_check() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_SKIP_SHADER_DB_CHECK").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let rva = 0x374f361usize;
+        let addr = (base + rva) as *mut u8;
+        let old_byte = unsafe { core::ptr::read_unaligned(addr) };
+        if old_byte != 0xCC {
+            record("d3d12_xs", "diag.patch", &format!("skip shader DB check: EXE+0x374f361 byte={old_byte:#04x} (not 0xcc, left as is)"));
+            return;
+        }
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(addr as *mut c_void, 1, 0x40, &mut old_protect) } == 0 {
+            record("d3d12_xs", "diag.patch", &format!("skip shader DB check: EXE+0x374f361 VirtualProtect failed (old=0x{old_byte:02x})"));
+            return;
+        }
+        unsafe { core::ptr::write_unaligned(addr, 0x90u8) };
+        unsafe { FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 1) };
+        let mut tmp = 0u32;
+        unsafe { VirtualProtect(addr as *mut c_void, 1, old_protect, &mut tmp) };
+        record("d3d12_xs", "diag.patch", "skip shader DB check: EXE+0x374f361 int3 -> NOP (old=0xcc)");
+    });
+}
+
+fn patch_skip_bink_init() {
+    static DONE: std::sync::Once = std::sync::Once::new();
+    if std::env::var_os("TOMBOX_SKIP_BINK_INIT").is_none() {
+        return;
+    }
+    DONE.call_once(|| {
+        extern "system" {
+            fn GetModuleHandleW(n: *const u16) -> *mut c_void;
+            fn GetCurrentProcess() -> *mut c_void;
+            fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+            fn FlushInstructionCache(proc: *mut c_void, addr: *const c_void, size: usize) -> i32;
+        }
+        let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+        let rva = 0x577f5bdusize;
+        let addr = base + rva;
+        let bytes = unsafe { core::ptr::read_unaligned(addr as *const [u8; 5]) };
+        let rel = i32::from_le_bytes([bytes[1], bytes[2], bytes[3], bytes[4]]);
+        let call_target = (addr as isize + 5 + rel as isize) as usize;
+        let want_target = base + 0x15e3c10usize;
+        if bytes[0] != 0xE8 || call_target != want_target {
+            record("d3d12_xs", "diag.patch", &format!("skip bink init: EXE+0x577f5bd old={:02x?} call_target={call_target:#x} (want E8 -> {want_target:#x}, left as is)", bytes));
+            return;
+        }
+        let mut old_protect = 0u32;
+        if unsafe { VirtualProtect(addr as *mut c_void, 5, 0x40, &mut old_protect) } == 0 {
+            record("d3d12_xs", "diag.patch", &format!("skip bink init: EXE+0x577f5bd VirtualProtect failed (old={:02x?})", bytes));
+            return;
+        }
+        unsafe { core::ptr::write_unaligned(addr as *mut [u8; 5], [0x90u8; 5]) };
+        unsafe { FlushInstructionCache(GetCurrentProcess(), addr as *const c_void, 5) };
+        let mut tmp = 0u32;
+        unsafe { VirtualProtect(addr as *mut c_void, 5, old_protect, &mut tmp) };
+        record("d3d12_xs", "diag.patch", &format!("skip bink init: EXE+0x577f5bd -> 5xNOP (old={:02x?})", bytes));
+    });
+}
+
 /// Wrap a real `ID3D12Device` so we can intercept QueryInterface.
 pub fn wrap_device(real: *mut c_void) -> *mut c_void {
+    unsafe { crate::debug_queue::on_device(real) };
+    patch_heap_asserts();
     if !real.is_null() {
         unsafe { crate::shader_xlat::probe_typed_atomic64(real) };
         crate::blend_probe::note_device(real);
@@ -2326,7 +2860,15 @@ pub fn wrap_device(real: *mut c_void) -> *mut c_void {
     if (crate::rtcap::enabled() || crate::passcap::tables_on()) && !real.is_null() {
         unsafe { patch_real_device(real) };
     }
-    let w = Box::new(DeviceWrapper { vtable: vtable(), real, refs: AtomicU32::new(1) });
+    let vt = vtable();
+    if std::env::var_os("TOMBOX_SLOT_TRACE").is_some() && !real.is_null() {
+        unsafe { crate::ecl_trace::set_real_device(real) };
+        let slots = unsafe { core::slice::from_raw_parts_mut(vt as *mut usize, 160) };
+        let n = unsafe { crate::ecl_trace::install_device_stubs(slots) };
+        let nr = unsafe { crate::ecl_trace::install_real_device_stubs(real) };
+        record("d3d12_xs", "slot_trace", &format!("device slot trace armed for {n} slots; real device vtable armed for {nr} slots"));
+    }
+    let w = Box::new(DeviceWrapper { vtable: vt, real, refs: AtomicU32::new(1) });
     let p = Box::into_raw(w) as *mut c_void;
     crate::pso_lib::warm(real, p);
     WRAPPED.lock().unwrap_or_else(|e| e.into_inner()).push((real as usize, p as usize));

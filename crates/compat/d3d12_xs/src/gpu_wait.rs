@@ -58,6 +58,19 @@ pub fn poll_interval(flags: u32) -> u32 {
     }
 }
 
+pub const GRAPHICS_VA_LIMIT_MASK: u64 = 0xffff_0000_0000_0000;
+
+pub fn graphics_va_invalid(va: u64) -> bool {
+    if va == 0 || va & GRAPHICS_VA_LIMIT_MASK != 0 {
+        return true;
+    }
+    static WIDE: AtomicUsize = AtomicUsize::new(0);
+    if va & crate::console_slots::GRAPHICS_VA_HIGH_MASK != 0 && WIDE.fetch_add(1, Ordering::Relaxed) < 1 {
+        record("d3d12_xs", "gpu_wait", &format!("graphics address {va:#x} sets bits 40..47; the console VA space is 48-bit, so it is accepted (the previous 40-bit mask rejected these)"));
+    }
+    false
+}
+
 pub fn wait_args_error(va: u64, func: u32, flags: u32, align: u64) -> Option<&'static str> {
     if flags & WAIT_FLAGS_RESERVED != 0 {
         return Some("invalid flags");
@@ -71,7 +84,7 @@ pub fn wait_args_error(va: u64, func: u32, flags: u32, align: u64) -> Option<&'s
     if flags & WAIT_FLAG_PFP != 0 && func != FUNC_GREATER_EQUAL {
         return Some("waits using the PFP engine support only D3D12_COMPARISON_FUNC_GREATER_EQUAL");
     }
-    if va & crate::console_slots::GRAPHICS_VA_HIGH_MASK != 0 {
+    if graphics_va_invalid(va) {
         return Some("address must be in graphics memory");
     }
     if va % align != 0 {
@@ -620,7 +633,10 @@ mod tests {
         assert!(wait_args_error(0x1000, 9, 0, 4).is_some());
         assert!(wait_args_error(0x1002, FUNC_EQUAL, 0, 4).is_some());
         assert!(wait_args_error(0x1004, FUNC_EQUAL, 0, 8).is_some());
-        assert!(wait_args_error(0x100_0000_0000, FUNC_EQUAL, 0, 4).is_some());
+        assert_eq!(wait_args_error(0x100_0000_0000, FUNC_EQUAL, 0, 4), None);
+        assert_eq!(wait_args_error(0x29350ed0000, FUNC_EQUAL, 0, 4), None);
+        assert!(wait_args_error(0x1_0000_0000_0000, FUNC_EQUAL, 0, 4).is_some());
+        assert!(wait_args_error(0, FUNC_EQUAL, 0, 4).is_some());
         assert_eq!(poll_interval(0), 8);
         assert_eq!(poll_interval(0x20_0000), 0x20);
     }

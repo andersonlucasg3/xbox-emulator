@@ -1,5 +1,5 @@
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::collections::HashMap;
 use std::sync::Mutex;
 
@@ -71,6 +71,7 @@ extern "system" {
     fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
     fn RtlCaptureStackBackTrace(skip: u32, count: u32, frames: *mut *mut c_void, hash: *mut u32) -> u16;
     fn GetModuleHandleExW(flags: u32, addr: *const c_void, out: *mut *mut c_void) -> i32;
+    fn GetModuleHandleW(name: *const u16) -> *mut c_void;
     fn GetModuleFileNameW(h: *mut c_void, buf: *mut u16, n: u32) -> u32;
     fn ReadProcessMemory(p: *mut c_void, base: *const c_void, buf: *mut c_void, n: usize, read: *mut usize) -> i32;
 }
@@ -169,6 +170,36 @@ pub(crate) fn caller_pc() -> usize {
 }
 
 static LAYOUTS: Mutex<Option<HashMap<usize, ListLayout>>> = Mutex::new(None);
+
+static RUNTIME_LAYOUT: AtomicU8 = AtomicU8::new(0);
+
+fn detect_runtime_layout() -> (ListLayout, String) {
+    let pc = caller_pc();
+    if pc != 0 {
+        if let Some(base) = module_base(pc) {
+            return (layout_at(pc), format!("caller {} at {pc:#x}", module_name(base)));
+        }
+    }
+    let base = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+    if base != 0 {
+        let eds = module_editions(base);
+        return (layout_for(&eds), format!("main module {} GXDK editions {eds:?}", module_name(base)));
+    }
+    (ListLayout::Gxdk2021, "no caller module and no main module".to_string())
+}
+
+pub fn runtime_layout() -> ListLayout {
+    match RUNTIME_LAYOUT.load(Ordering::Relaxed) {
+        1 => ListLayout::Gxdk2021,
+        2 => ListLayout::Gxdk2504,
+        _ => {
+            let (layout, source) = detect_runtime_layout();
+            RUNTIME_LAYOUT.store(if layout == ListLayout::Gxdk2504 { 2 } else { 1 }, Ordering::Relaxed);
+            record("d3d12_xs", "cl_edition", &format!("runtime layout {layout:?} from {source}; cached for the rest of the process"));
+            layout
+        }
+    }
+}
 
 pub(crate) fn layout_at(pc: usize) -> ListLayout {
     let Some(base) = module_base(pc) else { return ListLayout::Gxdk2021 };

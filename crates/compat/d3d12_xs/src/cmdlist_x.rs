@@ -1,6 +1,6 @@
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 use compat_common::record;
 
@@ -32,6 +32,7 @@ static REAL_RATE: AtomicUsize = AtomicUsize::new(0);
 static REAL_RATE_IMAGE: AtomicUsize = AtomicUsize::new(0);
 static VRS_TIER: AtomicI32 = AtomicI32::new(-1);
 static SHIMS: Mutex<Option<HashMap<usize, usize>>> = Mutex::new(None);
+static CLOSED: std::sync::LazyLock<Mutex<HashSet<usize>>> = std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
 pub unsafe fn install(xbox_vt: &[AtomicUsize], real_vt: *const usize) {
     REAL_QI.store(*real_vt, Ordering::Relaxed);
@@ -106,12 +107,29 @@ pub unsafe fn dump_device_messages(dev: *mut c_void, tag: &str) {
     release(iq);
 }
 
+pub fn forget_closed(list: *mut c_void) {
+    CLOSED.lock().unwrap_or_else(|e| e.into_inner()).remove(&(list as usize));
+}
+
 unsafe extern "system" fn close_x(this: *mut c_void) -> i32 {
+    let idempotent = std::env::var("TOMBOX_CLOSE_IDEMPOTENT").map(|v| v.trim() == "1").unwrap_or(false);
+    if idempotent && CLOSED.lock().unwrap_or_else(|e| e.into_inner()).contains(&(this as usize)) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 8 {
+            record("d3d12_xs", "cmdlist.close", &format!("idempotent Close: list {this:p} already closed; returning S_OK without calling the real Close"));
+        }
+        crate::ecl_probe::on_close(this, 0);
+        crate::gpu_wait::on_close(this);
+        return 0;
+    }
     let f: unsafe extern "system" fn(*mut c_void) -> i32 = core::mem::transmute(REAL_CLOSE.load(Ordering::Relaxed));
     crate::gds::on_close(this);
     crate::global_bind::on_close(this);
     crate::centroid_bind::on_close(this);
     let hr = f(this);
+    if hr >= 0 {
+        CLOSED.lock().unwrap_or_else(|e| e.into_inner()).insert(this as usize);
+    }
     crate::ecl_probe::on_close(this, hr);
     crate::gpu_wait::on_close(this);
     if hr < 0 {

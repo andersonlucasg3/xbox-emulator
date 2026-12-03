@@ -1810,17 +1810,26 @@ fn clear_presubmitted(chain: &[*mut c_void]) {
 }
 
 pub(crate) unsafe fn submit_part(list: *mut c_void, queue: *mut c_void) {
+    if let Some(hr) = crate::ecl_probe::failed_close(list as usize) {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        if N.fetch_add(1, Ordering::Relaxed) < 16 {
+            record("d3d12_xs", "cl2_state", &format!("ERROR: submit_part of list {list:p} whose real Close failed hr={hr:#010x} was not submitted (the PC runtime removes the device for it)"));
+        }
+        return;
+    }
     let exec: crate::gpu_wait::ExecFn = unsafe { core::mem::transmute(vslot(queue, QUEUE_EXECUTE)) };
     let l = [list];
     unsafe { crate::title_heap::sync_for_execute(&l) };
     crate::title_shadow::before_execute();
     let sig = if crate::gpu_wait::signal_fn() != 0 { crate::gpu_wait::signal_fn() } else { unsafe { vslot(queue, 14) } };
     unsafe { crate::placed_offset::before_submit(queue, &l, exec as usize, sig) };
+    let bg = unsafe { crate::ecl_trace::before("submit_part", queue, &l, &l) };
     if crate::gpu_wait::has_queue_fns() {
         unsafe { crate::gpu_wait::submit(queue, &l, exec, crate::gpu_wait::signal_fn(), crate::gpu_wait::wait_fn()) };
     } else {
         unsafe { exec(queue, 1, l.as_ptr()) };
     }
+    unsafe { crate::ecl_trace::after("submit_part", queue, &l, bg) };
     unsafe { crate::placed_offset::after_submit(queue, &l, exec as usize, sig) };
     unsafe { crate::title_shadow::after_execute(queue, crate::gpu_wait::signal_fn(), crate::gpu_wait::wait_fn()) };
     unsafe { crate::list_split::after_submit(queue, &l) };
@@ -1951,6 +1960,7 @@ unsafe extern "system" fn w_reset(this: *mut c_void, alloc: *mut c_void, pso: *m
     clear_presubmitted(&[this]);
     release_list_parts(this);
     if hr >= 0 {
+        crate::cmdlist_x::forget_closed(this);
         crate::cl_fw::forget(crate::list_split::origin_of(this));
         with(this, |s| {
             *s = ListState { open: true, list9: s.list9, pso: (!pso.is_null()).then_some(pso as usize), ..ListState::default() };

@@ -377,6 +377,30 @@ fn present_flags() -> u32 {
     if TEARING.load(Ordering::Relaxed) && crate::frame_fast::uncapped() { PRESENT_ALLOW_TEARING } else { 0 }
 }
 
+fn present_copy_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*OFF.get_or_init(|| std::env::var("TOMBOX_PRESENT_COPY_OFF").map(|v| v == "1").unwrap_or(false)) {
+        return false;
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        record("d3d12_xs", "present", "present copy submission disabled by TOMBOX_PRESENT_COPY_OFF");
+    }
+    true
+}
+
+fn present_off() -> bool {
+    static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*OFF.get_or_init(|| std::env::var("TOMBOX_PRESENT_OFF").map(|v| v == "1").unwrap_or(false)) {
+        return false;
+    }
+    static LOGGED: AtomicBool = AtomicBool::new(false);
+    if !LOGGED.swap(true, Ordering::Relaxed) {
+        record("d3d12_xs", "present", "swapchain Present disabled by TOMBOX_PRESENT_OFF");
+    }
+    true
+}
+
 unsafe fn tearing_supported(factory: *mut c_void) -> bool {
     let mut f5: *mut c_void = core::ptr::null_mut();
     if vcall!(factory, 0, fn(*const Guid, *mut *mut c_void) -> i32, &IID_FACTORY5, &mut f5) < 0 || f5.is_null() {
@@ -657,9 +681,11 @@ unsafe fn present_frame(st: &mut State, queue: *mut c_void, src: *mut c_void) ->
     crate::gpuprof::own_close(st.list);
     let hr = vcall!(st.list, 9, fn() -> i32);
     if let Some((rb_src, rb_dst)) = snaps {
-        if hr >= 0 {
+        if hr >= 0 && !present_copy_off() {
             let lists = [st.list];
+            let bg = unsafe { crate::ecl_trace::before("present_copy", queue, &[], &lists) };
             vcall!(queue, 10, fn(u32, *const *mut c_void) -> (), 1, lists.as_ptr());
+            unsafe { crate::ecl_trace::after("present_copy", queue, &lists, bg) };
             st.fence_value += 1;
             vcall!(queue, 14, fn(*mut c_void, u64) -> i32, st.fence, st.fence_value);
             if crate::present_wait::wait_fence(st.fence, st.fence_value, 5000) {
@@ -682,7 +708,7 @@ unsafe fn present_frame(st: &mut State, queue: *mut c_void, src: *mut c_void) ->
         if hr < 0 {
             return Err(format!("present list Close hr={hr:#010x}"));
         }
-        let hr = vcall!(st.swapchain, 8, fn(u32, u32) -> i32, 0, present_flags());
+        let hr = if present_off() { 0 } else { vcall!(st.swapchain, 8, fn(u32, u32) -> i32, 0, present_flags()) };
         if hr < 0 {
             crate::dred::on_failure(hr, "swapchain Present");
             return Err(format!("swapchain Present hr={hr:#010x}"));
@@ -695,10 +721,14 @@ unsafe fn present_frame(st: &mut State, queue: *mut c_void, src: *mut c_void) ->
         return Err(format!("present list Close hr={hr:#010x}"));
     }
     let lists = [st.list];
-    vcall!(queue, 10, fn(u32, *const *mut c_void) -> (), 1, lists.as_ptr());
-    st.fence_value += 1;
-    vcall!(queue, 14, fn(*mut c_void, u64) -> i32, st.fence, st.fence_value);
-    let hr = crate::perf::timed(crate::perf::PFLIP, || vcall!(st.swapchain, 8, fn(u32, u32) -> i32, 0, present_flags()));
+    if !present_copy_off() {
+        let bg = unsafe { crate::ecl_trace::before("present_copy", queue, &[], &lists) };
+        vcall!(queue, 10, fn(u32, *const *mut c_void) -> (), 1, lists.as_ptr());
+        unsafe { crate::ecl_trace::after("present_copy", queue, &lists, bg) };
+        st.fence_value += 1;
+        vcall!(queue, 14, fn(*mut c_void, u64) -> i32, st.fence, st.fence_value);
+    }
+    let hr = if present_off() { 0 } else { crate::perf::timed(crate::perf::PFLIP, || vcall!(st.swapchain, 8, fn(u32, u32) -> i32, 0, present_flags())) };
     if hr < 0 {
         crate::dred::on_failure(hr, "swapchain Present");
         return Err(format!("swapchain Present hr={hr:#010x}"));
@@ -729,6 +759,7 @@ unsafe fn ts_freq(queue: *mut c_void) -> u64 {
 unsafe extern "system" fn present_x(queue: *mut c_void, plane_count: u32, planes: *const u8, _params: *const u8) -> i32 {
     static CALLS: AtomicUsize = AtomicUsize::new(0);
     let n = CALLS.fetch_add(1, Ordering::Relaxed);
+    unsafe { crate::ecl_trace::present(queue, n) };
     let entry = crate::frame::qpc();
     let mut presented = false;
     let r = present_x_body(queue, plane_count, planes, n, entry, &mut presented);
@@ -798,6 +829,9 @@ unsafe fn present_x_body(queue: *mut c_void, plane_count: u32, planes: *const u8
                 crate::frame_csv::present_done(st.frames, entry);
             }
             *shown = true;
+            if st.frames == 1 {
+                unsafe { crate::debug_queue::dump_new("after-present1") };
+            }
             crate::pso_lib::on_present();
         }
         Err(e) => {
@@ -938,7 +972,7 @@ macro_rules! qlow {
         }
     };
 }
-qlow!((l8,8),(l9,9),(l10,10),(l11,11),(l12,12),(l13,13),(l14,14),(l15,15),(l16,16),(l17,17),(l18,18));
+qlow!((l8,8),(l9,9),(l10,10),(l11,11),(l12,12),(l13,13),(l14,14),(l15,15),(l16,16),(l17,17));
 
 /// Title-side ExecuteCommandLists (PC slot 10): the title passes command-list *shims*
 /// (see cmdlist_wrap); translate them to the real lists before submitting.
@@ -974,7 +1008,9 @@ unsafe extern "system" fn exec_lists_x(queue: *mut c_void, n: u32, lists: *const
     crate::hang_cap::note_exec(queue, &title, &real);
     crate::placed_offset::before_submit(queue, &real, f as usize, crate::hang_cap::signal_fn(REAL_QVT[14].load(Ordering::Relaxed)));
     crate::gpuprof::ecl_begin(queue, f, &real, enter);
+    let bg = unsafe { crate::ecl_trace::before("exec_lists_x", queue, &title, &real) };
     crate::slowcall::time("queue ExecuteCommandLists", || crate::gpu_wait::submit(queue, &real, f, crate::hang_cap::signal_fn(REAL_QVT[14].load(Ordering::Relaxed)), crate::hang_cap::wait_fn(REAL_QVT[15].load(Ordering::Relaxed))));
+    unsafe { crate::ecl_trace::after("exec_lists_x", queue, &real, bg) };
     crate::gpuprof::ecl_end(queue, f);
     crate::placed_offset::after_submit(queue, &real, f as usize, crate::hang_cap::signal_fn(REAL_QVT[14].load(Ordering::Relaxed)));
     crate::ecl_probe::check("ExecuteCommandLists", queue, REAL_QVT[18].load(Ordering::Relaxed), &title, &real, before);
@@ -1004,35 +1040,154 @@ pub fn real_queue_slot(i: usize) -> usize {
     REAL_QVT.get(i).map_or(0, |v| v.load(Ordering::Relaxed))
 }
 
-#[unsafe(naked)]
-unsafe extern "system" fn q_freq_dispatch() {
-    core::arch::naked_asm!(
-        "mov rax, [rsp]",
-        "sub rax, [rip + {base}]",
-        "cmp rax, [rip + {size}]",
-        "jb 2f",
-        "lea rax, [rip + {real}]",
-        "jmp qword ptr [rax + 128]",
-        "2:",
-        "jmp {x}",
-        base = sym EXE_BASE, size = sym EXE_SIZE, real = sym REAL_QVT, x = sym queue_freq,
-    );
+static QS16_CALLER: AtomicUsize = AtomicUsize::new(0);
+static QS17_CALLER: AtomicUsize = AtomicUsize::new(0);
+static QS18_CALLER: AtomicUsize = AtomicUsize::new(0);
+static QS19_CALLER: AtomicUsize = AtomicUsize::new(0);
+static QS20_CALLER: AtomicUsize = AtomicUsize::new(0);
+
+fn qs_offset(caller: usize) -> usize {
+    caller.wrapping_sub(EXE_BASE.load(Ordering::Relaxed))
 }
 
-#[unsafe(naked)]
-unsafe extern "system" fn q_calib_dispatch() {
-    core::arch::naked_asm!(
-        "mov rax, [rsp]",
-        "sub rax, [rip + {base}]",
-        "cmp rax, [rip + {size}]",
-        "jb 2f",
-        "lea rax, [rip + {real}]",
-        "jmp qword ptr [rax + 136]",
-        "2:",
-        "jmp {x}",
-        base = sym EXE_BASE, size = sym EXE_SIZE, real = sym REAL_QVT, x = sym queue_calib,
-    );
+unsafe extern "system" fn q16_title(queue: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let layout = crate::cl_edition::runtime_layout();
+    match layout {
+        crate::cl_edition::ListLayout::Gxdk2504 => {
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32 =
+                unsafe { core::mem::transmute(REAL_QVT[14].load(Ordering::Relaxed)) };
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 4 {
+                let caller = qs_offset(QS16_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.Signal16", &format!("n={n} layout={layout:?} caller=EXE+{caller:#x} fence={fence:p} value={value} -> PC Signal slot 14"));
+            }
+            unsafe { f(queue, fence, value) }
+        }
+        crate::cl_edition::ListLayout::Gxdk2021 => unsafe { queue_freq(queue, fence as *mut u64) },
+    }
 }
+
+unsafe extern "system" fn q17_title(queue: *mut c_void, fence: *mut c_void, value: u64) -> i32 {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let layout = crate::cl_edition::runtime_layout();
+    match layout {
+        crate::cl_edition::ListLayout::Gxdk2504 => {
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void, u64) -> i32 =
+                unsafe { core::mem::transmute(REAL_QVT[15].load(Ordering::Relaxed)) };
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 4 {
+                let caller = qs_offset(QS17_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.Wait17", &format!("n={n} layout={layout:?} caller=EXE+{caller:#x} fence={fence:p} value={value} -> PC Wait slot 15"));
+            }
+            unsafe { f(queue, fence, value) }
+        }
+        crate::cl_edition::ListLayout::Gxdk2021 => unsafe { queue_calib(queue, fence as *mut u64, value as *mut u64) },
+    }
+}
+
+unsafe extern "system" fn q18_title(queue: *mut c_void, out: *mut u64) -> i32 {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    static LEGACY: AtomicUsize = AtomicUsize::new(0);
+    let layout = crate::cl_edition::runtime_layout();
+    match layout {
+        crate::cl_edition::ListLayout::Gxdk2504 => {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 4 {
+                let caller = qs_offset(QS18_CALLER.load(Ordering::Relaxed));
+                let before = if out.is_null() { String::from("null") } else { format!("{:#x}", unsafe { core::ptr::read_unaligned(out) }) };
+                record("d3d12_xs", "queue.Freq18", &format!("n={n} layout={layout:?} caller=EXE+{caller:#x} out={out:p} value_before={before} -> console timestamp frequency 0x5f21070"));
+            }
+            unsafe { queue_freq(queue, out) }
+        }
+        crate::cl_edition::ListLayout::Gxdk2021 => {
+            if LEGACY.fetch_add(1, Ordering::Relaxed) < 1 {
+                let caller = qs_offset(QS18_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.slot18", &format!("legacy layout: slot 18 is PC GetDesc from EXE+{caller:#x}; forwarded to the real method"));
+            }
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                unsafe { core::mem::transmute(REAL_QVT[18].load(Ordering::Relaxed)) };
+            unsafe { f(queue, out as *mut c_void) }
+        }
+    }
+}
+
+unsafe extern "system" fn q19_title(queue: *mut c_void, gpu: *mut u64, cpu: *mut u64) -> i32 {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let layout = crate::cl_edition::runtime_layout();
+    match layout {
+        crate::cl_edition::ListLayout::Gxdk2504 => {
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 4 {
+                let caller = qs_offset(QS19_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.Calib19", &format!("n={n} layout={layout:?} caller=EXE+{caller:#x} gpu={gpu:p} cpu={cpu:p} -> console calibration"));
+            }
+            unsafe { queue_calib(queue, gpu, cpu) }
+        }
+        crate::cl_edition::ListLayout::Gxdk2021 => {
+            if N.fetch_add(1, Ordering::Relaxed) < 1 {
+                let caller = qs_offset(QS19_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.slot19", &format!("legacy layout: slot 19 has no Xbox meaning from EXE+{caller:#x} -> S_OK (no-op)"));
+            }
+            0
+        }
+    }
+}
+
+unsafe extern "system" fn q20_title(queue: *mut c_void, out: *mut c_void) -> i32 {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let layout = crate::cl_edition::runtime_layout();
+    match layout {
+        crate::cl_edition::ListLayout::Gxdk2504 => {
+            let f: unsafe extern "system" fn(*mut c_void, *mut c_void) -> i32 =
+                unsafe { core::mem::transmute(REAL_QVT[18].load(Ordering::Relaxed)) };
+            let n = N.fetch_add(1, Ordering::Relaxed);
+            if n < 4 {
+                let caller = qs_offset(QS20_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.Desc20", &format!("n={n} layout={layout:?} caller=EXE+{caller:#x} out={out:p} -> PC GetDesc slot 18"));
+            }
+            unsafe { f(queue, out) }
+        }
+        crate::cl_edition::ListLayout::Gxdk2021 => {
+            if N.fetch_add(1, Ordering::Relaxed) < 1 {
+                let caller = qs_offset(QS20_CALLER.load(Ordering::Relaxed));
+                record("d3d12_xs", "queue.slot20", &format!("legacy layout: slot 20 has no Xbox meaning from EXE+{caller:#x} -> S_OK (no-op)"));
+            }
+            0
+        }
+    }
+}
+
+macro_rules! qlayout_dispatch {
+    ($(($name:ident, $title:ident, $callers:ident, $slot:literal)),* $(,)?) => {
+        $(
+            #[unsafe(naked)]
+            unsafe extern "system" fn $name() {
+                core::arch::naked_asm!(
+                    "mov rax, [rsp]",
+                    "mov [rip + {callers}], rax",
+                    "sub rax, [rip + {base}]",
+                    "cmp rax, [rip + {size}]",
+                    "jb 2f",
+                    "lea rax, [rip + {real}]",
+                    "jmp qword ptr [rax + {off}]",
+                    "2:",
+                    "jmp {x}",
+                    base = sym EXE_BASE, size = sym EXE_SIZE, real = sym REAL_QVT,
+                    callers = sym $callers, x = sym $title, off = const $slot * 8,
+                );
+            }
+        )*
+    };
+}
+
+qlayout_dispatch!(
+    (qs16, q16_title, QS16_CALLER, 16),
+    (qs17, q17_title, QS17_CALLER, 17),
+    (qs18, q18_title, QS18_CALLER, 18),
+    (qs19, q19_title, QS19_CALLER, 19),
+    (qs20, q20_title, QS20_CALLER, 20),
+);
 
 /// Vtable entry for slot 10: title callers get `exec_lists_x`, everyone else the real method.
 #[unsafe(naked)]
@@ -1071,10 +1226,15 @@ pub fn apply_queue_vtable(queue: *mut c_void) {
             install_qlow();
             crate::hang_cap::install_queue(&QUEUE_VT, &|i| REAL_QVT[i].load(Ordering::Relaxed));
             QUEUE_VT[10].store(q_exec_dispatch as usize, Ordering::Relaxed);
-            QUEUE_VT[16].store(q_freq_dispatch as usize, Ordering::Relaxed);
-            QUEUE_VT[17].store(q_calib_dispatch as usize, Ordering::Relaxed);
+            QUEUE_VT[16].store(qs16 as usize, Ordering::Relaxed);
+            QUEUE_VT[17].store(qs17 as usize, Ordering::Relaxed);
+            QUEUE_VT[18].store(qs18 as usize, Ordering::Relaxed);
+            QUEUE_VT[19].store(qs19 as usize, Ordering::Relaxed);
+            QUEUE_VT[20].store(qs20 as usize, Ordering::Relaxed);
             XBOX_QVT[30].store(present_x as usize, Ordering::Relaxed);
             XBOX_QVT[23].store(signal_x as usize, Ordering::Relaxed);
+            XBOX_QVT[25].store(signal_x as usize, Ordering::Relaxed);
+            XBOX_QVT[32].store(present_x as usize, Ordering::Relaxed);
             let base = GetModuleHandleW(core::ptr::null()) as usize;
             let e_lfanew = core::ptr::read_unaligned((base + 0x3c) as *const u32) as usize;
             let size = core::ptr::read_unaligned((base + e_lfanew + 0x50) as *const u32) as usize;
