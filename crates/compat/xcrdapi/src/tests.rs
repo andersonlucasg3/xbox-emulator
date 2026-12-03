@@ -265,6 +265,22 @@ fn factory_identity_and_vtable_layout() {
 }
 
 #[test]
+fn gdk_2504_factory_iid_reaches_the_same_factory() {
+    let f = factory();
+    unsafe {
+        let mut out: *mut c_void = core::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(IID_FACTORY_X.as_ptr() as *const c_void, &mut out), S_OK);
+        assert_eq!(out, f);
+        out = core::ptr::null_mut();
+        assert_eq!(DStorageGetFactory(IID_FACTORY_X_GDK2504.as_ptr() as *const c_void, &mut out), S_OK);
+        assert_eq!(out, f);
+        let mut bad: *mut c_void = 1 as *mut c_void;
+        assert_eq!(DStorageGetFactory(IID_D3D12_FENCE_PC.as_ptr() as *const c_void, &mut bad), E_NOINTERFACE);
+        assert!(bad.is_null());
+    }
+}
+
+#[test]
 fn queue_creation_validation() {
     let f = factory();
     unsafe {
