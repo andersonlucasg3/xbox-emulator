@@ -21,6 +21,8 @@ struct Entry {
     tid: u32,
     slot: u32,
     gdrr: i32,
+    caller: usize,
+    args: [usize; 4],
 }
 
 #[derive(Clone, Copy)]
@@ -293,7 +295,11 @@ fn slot_list(ring: &VecDeque<Entry>, take: usize) -> String {
 }
 
 fn ring_note(ring_slot: &'static Mutex<Option<VecDeque<Entry>>>, counters: &'static Counters, tag: &str, after: &str, before: &str, slot: u32, gdrr: i32, ts_ms: u64) {
-    let entry = Entry { ts_ms, tid: unsafe { GetCurrentThreadId() }, slot, gdrr };
+    ring_note_full(ring_slot, counters, tag, after, before, slot, gdrr, ts_ms, 0, [0; 4])
+}
+
+fn ring_note_full(ring_slot: &'static Mutex<Option<VecDeque<Entry>>>, counters: &'static Counters, tag: &str, after: &str, before: &str, slot: u32, gdrr: i32, ts_ms: u64, caller: usize, args: [usize; 4]) {
+    let entry = Entry { ts_ms, tid: unsafe { GetCurrentThreadId() }, slot, gdrr, caller, args };
     let calls = counters.calls.fetch_add(1, Ordering::Relaxed) + 1;
     let mut flip: Option<String> = None;
     let mut summary: Option<String> = None;
@@ -386,7 +392,75 @@ pub unsafe extern "C" fn note_real_slot_entry(slot: u32, caller: usize, a3: usiz
         crate::console_slots_dev2::dump_placed_view_descs("removal seen at a serialized entry");
     }
     REAL_CALLS.with(|s| s.borrow_mut().push(RealCall { slot, gdrr, ts_ms, ret: caller, args: [a0, a1, a2, a3], desc, res_desc, tid, serialized, exit_ts_ms: 0, exit_gdrr: 0 }));
-    ring_note(&REAL_RING, &REAL_COUNTERS, "real_slot_trace", "real device", "real ", slot, gdrr, ts_ms);
+    ring_note_full(&REAL_RING, &REAL_COUNTERS, "real_slot_trace", "real device", "real ", slot, gdrr, ts_ms, caller, [a0, a1, a2, a3]);
+}
+
+fn view_desc_dump(slot: u32, args: &[usize; 4]) -> String {
+    let descp = match slot {
+        17 | 18 | 20 | 21 => args[2],
+        19 => args[3],
+        _ => return String::new(),
+    };
+    if descp == 0 || !unsafe { readable(descp, 8) } {
+        return String::new();
+    }
+    let len = if slot == 17 { 8 } else { 0x28 };
+    let d = unsafe { core::slice::from_raw_parts(descp as *const u8, len) };
+    let mut s = format!(" pDesc={descp:#x} {d:02x?}");
+    if slot == 18 || slot == 19 {
+        let res = args[1];
+        if res != 0 && unsafe { readable(res, 0x38) } {
+            let vt = unsafe { core::ptr::read_unaligned(res as *const usize) };
+            if vt != 0 && unsafe { readable(vt + 80, 8) } {
+                let p = unsafe { core::ptr::read_unaligned((vt + 80) as *const usize) };
+                if p != 0 {
+                    let mut rd = [0u8; 0x38];
+                    let f: unsafe extern "system" fn(*mut c_void, *mut u8) -> *mut u8 = unsafe { core::mem::transmute(p) };
+                    unsafe { f(res as *mut c_void, rd.as_mut_ptr()) };
+                    s.push_str(&format!(" pResource={res:#x} desc {rd:02x?}"));
+                }
+            }
+            if let Some(o) = crate::placed_offset::of(res) {
+                s.push_str(&format!(" placed_offset bytes={:#x} width={:#x} heap={:#x}+{:#x}", o.bytes, o.width, o.heap, o.heap_off));
+            }
+        }
+    }
+    s
+}
+
+fn mod_bases() -> (usize, usize) {
+    unsafe { (GetModuleHandleW(core::ptr::null()) as usize, find_module_base(note_real_slot_exit as usize)) }
+}
+
+fn caller_tag(caller: usize, exe: usize, dll: usize) -> String {
+    if dll != 0 && caller >= dll && caller.wrapping_sub(dll) < 0x40_0000 {
+        format!("d3d12_xs.dll+{:#x}", caller - dll)
+    } else if exe != 0 && caller >= exe && caller.wrapping_sub(exe) < 0x1000_0000 {
+        format!("EXE+{:#x}", caller - exe)
+    } else {
+        format!("{caller:#x}")
+    }
+}
+
+fn real_tail(take: usize) -> String {
+    let (exe, dll) = mod_bases();
+    let guard = REAL_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ring) = guard.as_ref() else { return String::new() };
+    let mut s = String::new();
+    for e in ring.iter().skip(ring.len().saturating_sub(take)) {
+        s.push_str(&format!(
+            "{}/{}:{}[{:#x},{:#x},{:#x},{:#x}]g{:#x} ",
+            e.slot, e.tid, caller_tag(e.caller, exe, dll), e.args[0], e.args[1], e.args[2], e.args[3], e.gdrr
+        ));
+    }
+    s
+}
+
+pub fn dump_recent(why: &str) {
+    let tail = real_tail(24);
+    if !tail.is_empty() {
+        record("d3d12_xs", "real_slot_trace", &format!("real device calls before {why}: {tail}"));
+    }
 }
 
 pub unsafe extern "C" fn note_real_slot_exit(slot: u32) -> usize {
@@ -437,19 +511,17 @@ pub unsafe extern "C" fn note_real_slot_exit(slot: u32) -> usize {
                 crate::console_slots_dev2::dump_placed_view_descs("first serialized flip");
             }
         } else if REAL_EXIT_FLIPS.fetch_add(1, Ordering::Relaxed) < 8 {
+            let (exe, dll) = mod_bases();
             let mut line = format!(
-                "GDRR flipped DURING real device slot {slot}: entry ts={} gdrr=0x0 -> exit ts={exit_ts} gdrr={exit_gdrr:#010x}; args=[{:#x}, {:#x}, {:#x}, {:#x}]",
-                c.ts_ms, c.args[0], c.args[1], c.args[2], c.args[3]
+                "GDRR flipped DURING real device slot {slot}: entry ts={} gdrr=0x0 -> exit ts={exit_ts} gdrr={exit_gdrr:#010x}; args=[{:#x}, {:#x}, {:#x}, {:#x}]; caller={} (exe_base={exe:#x} dll_base={dll:#x})",
+                c.ts_ms, c.args[0], c.args[1], c.args[2], c.args[3], caller_tag(c.ret, exe, dll)
             );
             if slot == REAL_CREATE_SRV_SLOT {
-                let (exe, dll) = unsafe { (GetModuleHandleW(core::ptr::null()) as usize, find_module_base(note_real_slot_exit as usize)) };
                 let res_vtbl = if unsafe { readable(c.args[1], 8) } { unsafe { core::ptr::read_unaligned(c.args[1] as *const usize) } } else { 0 };
-                line.push_str(&format!(
-                    "; pResource_vtbl={res_vtbl:#x}; caller={:#x} (exe_base={exe:#x} dll_base={dll:#x})",
-                    c.ret
-                ));
+                line.push_str(&format!("; pResource_vtbl={res_vtbl:#x}"));
             }
-            line.push_str(&format!("; ring tail: {tail}"));
+            line.push_str(&format!(";{}", view_desc_dump(slot, &c.args)));
+            line.push_str(&format!("; ring tail: {tail}; real tail: {}", real_tail(24)));
             record("d3d12_xs", "real_slot_trace", &line);
         }
     } else if c.serialized && slot_log_on() && FIRST_SERIALIZED_FLIP.load(Ordering::Relaxed) != 0 && POST_FLIP_CALLS.fetch_add(1, Ordering::Relaxed) < 3 {
@@ -618,4 +690,175 @@ pub unsafe fn install_real_device_stubs(real: *mut c_void) -> usize {
     let _ = REAL_STUB_ADDRS.set(addrs);
     let _ = REAL_STUB_COUNT.set(n);
     n
+}
+
+const PROBE_SLOTS: [usize; 16] = [17, 18, 19, 20, 21, 27, 28, 29, 30, 34, 35, 36, 38, 39, 41, 43];
+const PROBE_RING_CAP: usize = 256;
+
+#[derive(Clone, Copy)]
+struct ProbeCall {
+    ts_ms: u64,
+    tid: u32,
+    slot: u32,
+    caller: usize,
+    args: [usize; 4],
+    entry_gdrr: i32,
+    exit_gdrr: i32,
+}
+
+static PROBE_RING: Mutex<Option<VecDeque<ProbeCall>>> = Mutex::new(None);
+static PROBE_FLIPS: AtomicUsize = AtomicUsize::new(0);
+static GDRR_WATCH: AtomicUsize = AtomicUsize::new(0);
+static PROBE_COUNT: OnceLock<usize> = OnceLock::new();
+
+thread_local! {
+    static PROBE_STACK: std::cell::RefCell<Vec<ProbeCall>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn probe_tail(take: usize) -> String {
+    let (exe, dll) = mod_bases();
+    let guard = PROBE_RING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ring) = guard.as_ref() else { return String::new() };
+    let mut s = String::new();
+    for c in ring.iter().skip(ring.len().saturating_sub(take)) {
+        s.push_str(&format!(
+            "{}/{}:{}[{:#x},{:#x},{:#x},{:#x}]g{:#x}/{:#x} ",
+            c.slot, c.tid, caller_tag(c.caller, exe, dll), c.args[0], c.args[1], c.args[2], c.args[3], c.entry_gdrr, c.exit_gdrr
+        ));
+    }
+    s
+}
+
+fn wrapper_tail(take: usize) -> String {
+    let guard = RING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(ring) = guard.as_ref() else { return String::new() };
+    let mut s = String::new();
+    for e in ring.iter().skip(ring.len().saturating_sub(take)) {
+        s.push_str(&format!("{}/{}@{}/g{:#x} ", e.slot, e.tid, e.ts_ms, e.gdrr));
+    }
+    s
+}
+
+unsafe extern "C" fn note_probe_entry(slot: u32, caller: usize, a3: usize, a2: usize, a1: usize, a0: usize) {
+    let entry_gdrr = unsafe { real_gdrr() };
+    PROBE_STACK.with(|s| s.borrow_mut().push(ProbeCall {
+        ts_ms: now_ms(),
+        tid: unsafe { GetCurrentThreadId() },
+        slot,
+        caller,
+        args: [a0, a1, a2, a3],
+        entry_gdrr,
+        exit_gdrr: 0,
+    }));
+}
+
+unsafe extern "C" fn note_probe_exit(slot: u32) -> usize {
+    let exit_gdrr = unsafe { real_gdrr() };
+    let call = PROBE_STACK.with(|s| s.borrow_mut().pop());
+    let Some(mut c) = call else { return 0 };
+    if c.slot != slot {
+        return c.caller;
+    }
+    c.exit_gdrr = exit_gdrr;
+    let flipped = exit_gdrr != 0 && c.entry_gdrr == 0;
+    {
+        let mut guard = PROBE_RING.lock().unwrap_or_else(|e| e.into_inner());
+        let ring = guard.get_or_insert_with(|| VecDeque::with_capacity(PROBE_RING_CAP));
+        if ring.len() == PROBE_RING_CAP {
+            ring.pop_front();
+        }
+        ring.push_back(c);
+    }
+    if flipped && PROBE_FLIPS.fetch_add(1, Ordering::Relaxed) < 4 {
+        let (exe, dll) = mod_bases();
+        record("d3d12_xs", "call_probe", &format!(
+            "GDRR flip on real device slot {slot} tid={} entry_ts={} caller={} (exe_base={exe:#x} dll_base={dll:#x}) args=[{:#x},{:#x},{:#x},{:#x}] entry_gdrr={:#x} exit_gdrr={exit_gdrr:#010x};{} wand:{}{}",
+            c.tid, c.ts_ms, caller_tag(c.caller, exe, dll), c.args[0], c.args[1], c.args[2], c.args[3], c.entry_gdrr,
+            view_desc_dump(slot, &c.args),
+            wrapper_tail(24),
+            probe_tail(24)
+        ));
+    }
+    c.caller
+}
+
+fn call_probe_enabled() -> bool {
+    std::env::var_os("TOMBOX_CALL_PROBE").is_some()
+}
+
+pub unsafe fn install_call_probe(real: *mut c_void) -> usize {
+    if let Some(n) = PROBE_COUNT.get() {
+        return *n;
+    }
+    if real.is_null() {
+        let _ = PROBE_COUNT.set(0);
+        return 0;
+    }
+    unsafe { set_real_device(real) };
+    let vt = unsafe { *(real as *const *const usize) } as *mut usize;
+    if vt.is_null() {
+        let _ = PROBE_COUNT.set(0);
+        return 0;
+    }
+    let slots: Vec<usize> = PROBE_SLOTS.iter().copied().filter(|&s| unsafe { *vt.add(s) } != 0).collect();
+    let total = slots.len() * REAL_STUB_LEN;
+    let arena = if total == 0 { core::ptr::null_mut() } else { unsafe { VirtualAlloc(core::ptr::null_mut(), total, 0x3000, 0x40) } };
+    if arena.is_null() {
+        record("d3d12_xs", "call_probe", "stub arena VirtualAlloc failed, not armed");
+        let _ = PROBE_COUNT.set(0);
+        return 0;
+    }
+    let base = arena as usize;
+    let entry = note_probe_entry as usize;
+    let exit = note_probe_exit as usize;
+    let page = vt as usize & !0xFFFusize;
+    let end = (vt as usize + (REAL_LAST_SLOT + 1) * 8 + 0xFFFusize) & !0xFFFusize;
+    let mut old = 0u32;
+    if unsafe { VirtualProtect(page as *mut c_void, end - page, 0x04, &mut old) } == 0 {
+        record("d3d12_xs", "call_probe", &format!("VirtualProtect of the real device vtable {page:#x}..{end:#x} failed, not armed"));
+        let _ = PROBE_COUNT.set(0);
+        return 0;
+    }
+    for (i, &slot) in slots.iter().enumerate() {
+        let addr = base + i * REAL_STUB_LEN;
+        let target = unsafe { *vt.add(slot) };
+        let bytes = stub_bytes_exit(slot as u32, target, entry, exit);
+        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), addr as *mut u8, REAL_STUB_LEN) };
+        unsafe { *vt.add(slot) = addr };
+    }
+    unsafe { FlushInstructionCache(GetCurrentProcess(), arena as *const c_void, total) };
+    let mut tmp = 0u32;
+    unsafe { VirtualProtect(page as *mut c_void, end - page, old, &mut tmp) };
+    let n = slots.len();
+    let _ = PROBE_COUNT.set(n);
+    n
+}
+
+pub fn start_gdrr_watch() {
+    if std::env::var_os("TOMBOX_GDRR_WATCH").is_none() || GDRR_WATCH.swap(1, Ordering::AcqRel) != 0 {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("tombox-gdrr-watch".into()).spawn(|| loop {
+        let g = unsafe { real_gdrr() };
+        if g != 0 {
+            let (exe, dll) = mod_bases();
+            record("d3d12_xs", "gdrr.watch", &format!(
+                "device removed (GetDeviceRemovedReason={g:#010x}) seen by the watcher at ts={} exe_base={exe:#x} dll_base={dll:#x}; probe tail: {}; wrapper tail: {}{}",
+                now_ms(),
+                probe_tail(24),
+                wrapper_tail(24),
+                { let t = real_tail(16); if t.is_empty() { String::new() } else { format!("; real slot tail: {t}") } }
+            ));
+            crate::dred::report_once("GetDeviceRemovedReason (watch thread)", Some(g));
+            break;
+        }
+        std::thread::yield_now();
+    });
+    if spawned.is_err() {
+        record("d3d12_xs", "gdrr.watch", "device removal watcher thread could not start");
+    }
+}
+
+pub fn call_probe_requested() -> bool {
+    call_probe_enabled()
 }

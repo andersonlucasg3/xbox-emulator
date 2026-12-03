@@ -109,30 +109,95 @@ pub unsafe fn check(tag: &str, queue: *mut c_void, get_desc: usize, title: &[*mu
     }
 }
 
-const PROBE_SLOTS: usize = 64;
+const PROBE_SLOTS: usize = 96;
 static PREV: [AtomicUsize; PROBE_SLOTS] = [const { AtomicUsize::new(0) }; PROBE_SLOTS];
+static VT_BASE: AtomicUsize = AtomicUsize::new(0);
 static LAST: Mutex<Option<&'static str>> = Mutex::new(None);
 
-pub const PROBED: [(usize, &str, usize, usize); 19] = [
-    (14, "CreateDescriptorHeap", 1, 0x10),
-    (17, "CreateConstantBufferView", 1, 0x10),
-    (18, "CreateShaderResourceView", 2, 0x28),
-    (19, "CreateUnorderedAccessView", 3, 0x28),
-    (20, "CreateRenderTargetView", 2, 0x20),
-    (21, "CreateDepthStencilView", 2, 0x20),
-    (22, "CreateSampler", 1, 0x34),
-    (23, "CopyDescriptors", 0, 0),
-    (24, "CopyDescriptorsSimple", 0, 0),
-    (27, "CreateCommittedResource", 3, 0x38),
-    (28, "CreateHeap", 1, 0x28),
-    (29, "CreatePlacedResource", 3, 0x38),
-    (30, "CreateReservedResource", 1, 0x38),
+pub const PROBED: [(usize, &str, usize, usize); 83] = [
+    (8, "slot 8", 0, 0),
+    (9, "slot 9", 0, 0),
     (10, "CreateGraphicsPipelineState", 0, 0),
     (11, "CreateComputePipelineState", 0, 0),
+    (12, "slot 12", 0, 0),
+    (13, "CheckFeatureSupport", 0, 0),
+    (14, "CreateDescriptorHeap", 0, 0),
+    (15, "GetDescriptorHandleIncrementSize", 0, 0),
     (16, "CreateRootSignature", 0, 0),
-    (44, "CreatePlacedResourceX", 2, 0x38),
+    (17, "CreateConstantBufferView", 1, 8),
+    (18, "CreateShaderResourceView", 2, 40),
+    (19, "CreateUnorderedAccessView", 3, 40),
+    (20, "CreateRenderTargetView", 2, 40),
+    (21, "CreateDepthStencilView", 2, 40),
+    (22, "CreateSampler", 0, 0),
+    (23, "CopyDescriptors", 0, 0),
+    (24, "CopyDescriptorsSimple", 0, 0),
+    (25, "GetResourceAllocationInfo", 0, 0),
+    (26, "GetCustomHeapProperties", 0, 0),
+    (27, "CreateCommittedResource", 3, 56),
+    (28, "CreateHeap", 1, 40),
+    (29, "CreatePlacedResource", 3, 56),
+    (30, "CreateReservedResource", 1, 56),
+    (31, "slot 31", 0, 0),
+    (32, "slot 32", 0, 0),
+    (33, "slot 33", 0, 0),
+    (34, "MakeResident", 0, 0),
+    (35, "Evict", 0, 0),
+    (36, "CreateFence", 0, 0),
+    (37, "GetDeviceRemovedReason", 0, 0),
+    (38, "GetCopyableFootprints", 0, 0),
+    (39, "CreateQueryHeap", 0, 0),
+    (40, "SetStablePowerState", 0, 0),
+    (41, "CreateCommandSignature", 0, 0),
+    (42, "GetResourceTiling", 0, 0),
+    (43, "GetAdapterLuid", 0, 0),
+    (44, "CreatePlacedResourceX", 0, 0),
+    (45, "slot 45", 0, 0),
+    (46, "slot 46", 0, 0),
+    (47, "slot 47", 0, 0),
+    (48, "CreateCommandQueueX", 0, 0),
+    (49, "slot 49", 0, 0),
+    (50, "slot 50", 0, 0),
+    (51, "slot 51", 0, 0),
+    (52, "slot 52", 0, 0),
+    (53, "slot 53", 0, 0),
+    (54, "slot 54", 0, 0),
+    (55, "CreateDerivedPSOX", 0, 0),
+    (56, "slot 56", 0, 0),
+    (57, "slot 57", 0, 0),
+    (58, "slot 58", 0, 0),
+    (59, "slot 59", 0, 0),
     (60, "CreateGraphicsPipelineStateX", 0, 0),
+    (61, "CreateSamplerX", 0, 0),
     (62, "CreateComputePipelineStateX", 0, 0),
+    (63, "slot 63", 0, 0),
+    (64, "slot 64", 0, 0),
+    (65, "slot 65", 0, 0),
+    (66, "slot 66", 0, 0),
+    (67, "slot 67", 0, 0),
+    (68, "slot 68", 0, 0),
+    (69, "slot 69", 0, 0),
+    (70, "CreatePlacedRawShaderResourceViewX", 2, 64),
+    (71, "CreatePlacedUnorderedAccessViewX", 2, 64),
+    (72, "slot 72", 0, 0),
+    (73, "CreateCommandListX", 0, 0),
+    (74, "slot 74", 0, 0),
+    (75, "slot 75", 0, 0),
+    (76, "slot 76", 0, 0),
+    (77, "slot 77", 0, 0),
+    (78, "slot 78", 0, 0),
+    (79, "slot 79", 0, 0),
+    (80, "slot 80", 0, 0),
+    (81, "slot 81", 0, 0),
+    (82, "slot 82", 0, 0),
+    (83, "slot 83", 0, 0),
+    (84, "slot 84", 0, 0),
+    (85, "slot 85", 0, 0),
+    (86, "GatedUAVX", 0, 0),
+    (87, "slot 87", 0, 0),
+    (88, "slot 88", 0, 0),
+    (89, "slot 89", 0, 0),
+    (90, "slot 90", 0, 0),
 ];
 
 pub fn note_last(tag: &'static str) {
@@ -163,13 +228,43 @@ unsafe fn reason_of(dev: *mut c_void) -> Option<i32> {
     Some(unsafe { reason(dev) })
 }
 
+unsafe fn wrapper_this(args: &[usize; 8]) -> Option<usize> {
+    extern "system" {
+        fn IsBadReadPtr(p: *const c_void, n: usize) -> i32;
+    }
+    let vt = VT_BASE.load(Ordering::Relaxed);
+    if vt == 0 {
+        return None;
+    }
+    for k in 0..2 {
+        let p = args[k];
+        if p >= 0x10000 && unsafe { IsBadReadPtr(p as *const c_void, 8) } == 0 && unsafe { core::ptr::read_unaligned(p as *const usize) } == vt {
+            return Some(p);
+        }
+    }
+    None
+}
+
 unsafe fn probed_call(i: usize, args: [usize; 8]) -> usize {
     let (slot, tag, di, dl) = PROBED[i];
-    let real = unsafe { *((args[0] + 8) as *const *mut c_void) };
-    let watch = !GONE.load(Ordering::Relaxed);
+    let this = unsafe { wrapper_this(&args) };
+    let real = this.map_or(core::ptr::null_mut(), |t| unsafe { *((t + 8) as *const *mut c_void) });
+    if std::env::var_os("TOMBOX_PROBE_LOG").is_some() {
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        if n < 160 {
+            record("d3d12_xs", "probe.log", &format!(
+                "probe #{n} slot={slot} tag={tag} this={this:?} real={real:p} args=[{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}]",
+                args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]
+            ));
+        }
+    }
+    let watch = this.is_some() && !GONE.load(Ordering::Relaxed);
     let was = if watch { unsafe { reason_of(real) } } else { None };
     if watch && was.is_some_and(|h| h != 0) && !GONE.swap(true, Ordering::Relaxed) {
         record("d3d12_xs", "ecl.probe", &format!("device already removed (GetDeviceRemovedReason={:#010x}) when the title called {tag}; the removing call ran below this layer after the last probed call {:?}", was.unwrap_or(0), last()));
+        crate::ecl_trace::dump_recent("the title call that first saw the removed device");
+        crate::dred::report_once(tag, was);
     }
     let f: unsafe extern "system" fn(usize, usize, usize, usize, usize, usize, usize, usize) -> usize = unsafe { core::mem::transmute(PREV[slot].load(Ordering::Acquire)) };
     let r = unsafe { f(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7]) };
@@ -224,8 +319,89 @@ macro_rules! probes {
 }
 
 probes!(
-    (p0, 0), (p1, 1), (p2, 2), (p3, 3), (p4, 4), (p5, 5), (p6, 6), (p7, 7), (p8, 8), (p9, 9),
-    (p10, 10), (p11, 11), (p12, 12), (p13, 13), (p14, 14), (p15, 15), (p16, 16), (p17, 17), (p18, 18),
+    (p0, 0),
+    (p1, 1),
+    (p2, 2),
+    (p3, 3),
+    (p4, 4),
+    (p5, 5),
+    (p6, 6),
+    (p7, 7),
+    (p8, 8),
+    (p9, 9),
+    (p10, 10),
+    (p11, 11),
+    (p12, 12),
+    (p13, 13),
+    (p14, 14),
+    (p15, 15),
+    (p16, 16),
+    (p17, 17),
+    (p18, 18),
+    (p19, 19),
+    (p20, 20),
+    (p21, 21),
+    (p22, 22),
+    (p23, 23),
+    (p24, 24),
+    (p25, 25),
+    (p26, 26),
+    (p27, 27),
+    (p28, 28),
+    (p29, 29),
+    (p30, 30),
+    (p31, 31),
+    (p32, 32),
+    (p33, 33),
+    (p34, 34),
+    (p35, 35),
+    (p36, 36),
+    (p37, 37),
+    (p38, 38),
+    (p39, 39),
+    (p40, 40),
+    (p41, 41),
+    (p42, 42),
+    (p43, 43),
+    (p44, 44),
+    (p45, 45),
+    (p46, 46),
+    (p47, 47),
+    (p48, 48),
+    (p49, 49),
+    (p50, 50),
+    (p51, 51),
+    (p52, 52),
+    (p53, 53),
+    (p54, 54),
+    (p55, 55),
+    (p56, 56),
+    (p57, 57),
+    (p58, 58),
+    (p59, 59),
+    (p60, 60),
+    (p61, 61),
+    (p62, 62),
+    (p63, 63),
+    (p64, 64),
+    (p65, 65),
+    (p66, 66),
+    (p67, 67),
+    (p68, 68),
+    (p69, 69),
+    (p70, 70),
+    (p71, 71),
+    (p72, 72),
+    (p73, 73),
+    (p74, 74),
+    (p75, 75),
+    (p76, 76),
+    (p77, 77),
+    (p78, 78),
+    (p79, 79),
+    (p80, 80),
+    (p81, 81),
+    (p82, 82)
 );
 
 pub fn device_probe_enabled() -> bool {
@@ -237,6 +413,7 @@ pub fn install_device(v: &mut [usize]) {
     if !device_probe_enabled() {
         return;
     }
+    VT_BASE.store(v.as_ptr() as usize, Ordering::Release);
     for (i, &(slot, _, _, _)) in PROBED.iter().enumerate() {
         if slot < v.len() && slot < PROBE_SLOTS && v[slot] != 0 {
             PREV[slot].store(v[slot], Ordering::Release);

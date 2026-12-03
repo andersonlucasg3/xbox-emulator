@@ -2553,7 +2553,6 @@ pub(crate) fn vtable() -> *const usize {
             v[19] = create_uav_stripped as usize;
             record("d3d12_xs", "slots", "device slot 19 -> null UAV views on console depth+UAV textures created depth-only (TOMBOX_DEPTH_UAV_STRIP)");
         }
-        crate::ecl_probe::install_device(&mut v);
         crate::cbv_raw::hook_device(&mut v);
         crate::pso_lib::hook_device(&mut v);
         crate::cl_edition::install_device(&mut v);
@@ -2561,6 +2560,7 @@ pub(crate) fn vtable() -> *const usize {
         record("d3d12_xs", "slots", "device slot 108 -> GetResourceAllocationInfoX (diagnostic)");
         ROOT_SIG_FWD.store(v[16], Ordering::Relaxed);
         v[16] = create_root_signature as usize;
+        crate::ecl_probe::install_device(&mut v);
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }
@@ -2928,6 +2928,13 @@ pub fn wrap_device(real: *mut c_void) -> *mut c_void {
         let n = unsafe { crate::ecl_trace::install_device_stubs(slots) };
         let nr = unsafe { crate::ecl_trace::install_real_device_stubs(real) };
         record("d3d12_xs", "slot_trace", &format!("device slot trace armed for {n} slots; real device vtable armed for {nr} slots"));
+    }
+    if crate::ecl_trace::call_probe_requested() && !real.is_null() {
+        let slots = unsafe { core::slice::from_raw_parts_mut(vt as *mut usize, 160) };
+        let n = unsafe { crate::ecl_trace::install_device_stubs(slots) };
+        let nr = unsafe { crate::ecl_trace::install_call_probe(real) };
+        record("d3d12_xs", "call_probe", &format!("call probe armed for {n} wrapper slots and {nr} real create/view slots"));
+        crate::ecl_trace::start_gdrr_watch();
     }
     let w = Box::new(DeviceWrapper { vtable: vt, real, refs: AtomicU32::new(1) });
     let p = Box::into_raw(w) as *mut c_void;
