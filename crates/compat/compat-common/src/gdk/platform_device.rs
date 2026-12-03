@@ -34,6 +34,47 @@ const NAME: &[u8] = b"platform:/\0";
 const PREFIX: &[u8] = b"platform:";
 const MODULE: &str = "xmem";
 
+#[repr(C)]
+#[derive(Default, Clone, Copy)]
+struct RangeInfo {
+    base: usize,
+    alloc_base: usize,
+    alloc_protect: u32,
+    partition_id: u16,
+    pad0: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    kind: u32,
+    pad1: u32,
+}
+
+unsafe fn range_walk(start: usize, end: usize, fmt_cap: u32) -> (String, u32) {
+    let mut s = String::new();
+    let mut a = start;
+    let mut n = 0u32;
+    while a < end && n < 8192 {
+        let mut m = RangeInfo::default();
+        let q = VirtualQuery(a as *const c_void, &mut m as *mut RangeInfo as *mut c_void, core::mem::size_of::<RangeInfo>());
+        if q == 0 {
+            if n < fmt_cap {
+                s.push_str(&format!(" [+{:#x} vqfail err={:#x}]", a - start, GetLastError()));
+            }
+            break;
+        }
+        if n < fmt_cap {
+            s.push_str(&format!(" [+{:#x} b={:#x} ab={:#x} sz={:#x} st={:#x} pr={:#x} ty={:#x}]", a - start, m.base, m.alloc_base, m.region_size, m.state, m.protect, m.kind));
+        }
+        let next = m.base + m.region_size;
+        if next <= a {
+            break;
+        }
+        a = next;
+        n += 1;
+    }
+    (s, n)
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(name: *const u16) -> *mut c_void;
@@ -383,6 +424,19 @@ unsafe fn hook_probe_call(base: usize, cave: usize, site_off: usize, want_target
     true
 }
 
+unsafe fn shift_class(own: *mut u8, n: u32, o: usize, a: u32) -> usize {
+    const SHIFTS: [i64; 8] = [0, 0x10000, -0x10000, 0xf0000, -0xf0000, 0x100000, -0x100000, 0x1000];
+    for (i, &s) in SHIFTS.iter().enumerate() {
+        let p = o as i64 + s;
+        if p >= 0 && (p as usize) + 4 <= n as usize && a == core::ptr::read_unaligned(own.add(p as usize) as *const u32) {
+            return i;
+        }
+    }
+    usize::MAX
+}
+
+const SHIFT_CHARS: [char; 8] = ['.', 'T', 't', 'F', 'f', 'M', 'm', 'k'];
+
 unsafe extern "system" fn read_api_probe(hf: isize, buf: *mut u8, n: u32, got: *mut u32, ov: *mut u8) -> i32 {
     static N: AtomicUsize = AtomicUsize::new(0);
     static BIG: AtomicUsize = AtomicUsize::new(0);
@@ -400,18 +454,28 @@ unsafe extern "system" fn read_api_probe(hf: isize, buf: *mut u8, n: u32, got: *
     if huge {
         let ovb = if ov.is_null() { [0u8; 32] } else { core::ptr::read_unaligned(ov as *const [u8; 32]) };
         let mut alias = String::new();
+        let mut walk = String::new();
+        let mut regions = 0u32;
         if !buf.is_null() {
-            for (o1, o2) in [(0usize, 0xf0000usize), (0x1000, 0xf1000), (0x100000, 0x1f0000), (0x2000000, 0x2000000 + 0xf0000)] {
-                if o2 + 4 <= n as usize {
-                    core::ptr::write_unaligned(buf.add(o1) as *mut u32, 0x1111_1111);
-                    core::ptr::write_unaligned(buf.add(o2) as *mut u32, 0x2222_2222);
-                    let a = core::ptr::read_unaligned(buf.add(o1) as *const u32);
-                    let b = core::ptr::read_unaligned(buf.add(o2) as *const u32);
-                    alias.push_str(&format!(" [{o1:#x}]={a:#010x}/{b:#010x}"));
+            let (w, rn) = range_walk(buf as usize, buf as usize + n as usize, 20);
+            walk = w;
+            regions = rn;
+            let cands = [0usize, 0x1000, 0x10000, 0xd0000, 0xf0000, 0x1e0000, 0x100000, 0x1f0000, 0x1000000, 0x1010000, 0x10000000, 0x100f0000, 0x2000000, 0x20f0000, 0x20000, 0x200000];
+            for (i, &o) in cands.iter().enumerate() {
+                if o + 4 <= n as usize {
+                    core::ptr::write_unaligned(buf.add(o) as *mut u32, 0xAB00_0000u32 | i as u32);
                 }
             }
+            for &o in cands.iter() {
+                if o + 4 > n as usize {
+                    continue;
+                }
+                let v = core::ptr::read_unaligned(buf.add(o) as *const u32);
+                let hit = if v & 0xffff_0000 == 0xAB00_0000 { (v & 0xffff) as i64 } else { -1 };
+                alias.push_str(&format!(" [{o:#x}]={hit}"));
+            }
         }
-        crate::record_raw(MODULE, "platform.read", &format!("bigpre handle={hf:#x} buf={buf:p} n={n:#x} ov={ovb:02x?} before {} alias{alias}", tally(buf)));
+        crate::record_raw(MODULE, "platform.read", &format!("bigpre handle={hf:#x} buf={buf:p} n={n:#x} ov={ovb:02x?} before {} regions={regions} walk={walk} alias={alias}", tally(buf)));
     }
     let before = if buf.is_null() { 0 } else { core::ptr::read_unaligned(buf as *const u32) };
     let r = orig(hf, buf, n, got, ov);
@@ -466,7 +530,50 @@ unsafe extern "system" fn read_api_probe(hf: isize, buf: *mut u8, n: u32, got: *
                         }
                     }
                 }
-                crate::record_raw(MODULE, "platform.read", &format!("ownbuf={own:p} ret={r3} got={own_got:#x} err={:#x} {} cmp samples={samples} mism={mism} first={first:#x} shiftF={shift} backF={back}", GetLastError(), tally(own)));
+                let mut page_map = String::new();
+                let mut counts = [0u32; 8];
+                let mut pm_samples = 0u32;
+                for k in 0..64usize {
+                    let o = k * 0x10000;
+                    if o + 4 > n as usize {
+                        break;
+                    }
+                    let a = core::ptr::read_unaligned(buf.add(o) as *const u32);
+                    let c = shift_class(own, n, o, a);
+                    if c == usize::MAX {
+                        page_map.push('?');
+                    } else {
+                        counts[c] += 1;
+                        page_map.push(SHIFT_CHARS[c]);
+                    }
+                    pm_samples += 1;
+                }
+                let mut page_map16 = String::new();
+                let mut counts16 = [0u32; 8];
+                for k in 0..=17usize {
+                    let o = k * 0x1000000;
+                    if o + 4 > n as usize {
+                        break;
+                    }
+                    let a = core::ptr::read_unaligned(buf.add(o) as *const u32);
+                    let c = shift_class(own, n, o, a);
+                    if c == usize::MAX {
+                        page_map16.push('?');
+                    } else {
+                        counts16[c] += 1;
+                        page_map16.push(SHIFT_CHARS[c]);
+                    }
+                }
+                let mut firstmm = usize::MAX;
+                let mut o = 0usize;
+                while o + 4 <= n as usize && o < 0x800000 {
+                    if core::ptr::read_unaligned(buf.add(o) as *const u32) != core::ptr::read_unaligned(own.add(o) as *const u32) {
+                        firstmm = o;
+                        break;
+                    }
+                    o += 0x1000;
+                }
+                crate::record_raw(MODULE, "platform.read", &format!("ownbuf={own:p} ret={r3} got={own_got:#x} err={:#x} {} cmp samples={samples} mism={mism} first={first:#x} shiftF={shift} backF={back} firstmm={firstmm:#x} pm4M={page_map}/{pm_samples} counts={counts:?} pm16M={page_map16} counts16={counts16:?}", GetLastError(), tally(own)));
                 VirtualFree(own as *mut c_void, 0, 0x8000);
             }
         }
