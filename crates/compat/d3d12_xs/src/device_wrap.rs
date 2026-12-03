@@ -241,6 +241,17 @@ unsafe extern "system" fn create_command_queue_x(
 
 unsafe extern "system" fn create_command_allocator_x(this: *mut DeviceWrapper, t: u32, riid: *const c_void, ppv: *mut *mut c_void) -> i32 { unsafe { crate::xone_queue::create_allocator((*this).real, t, riid, ppv) } }
 
+const IID_XBOX_GRAPHICS_COMMAND_LIST_GDK2504: Guid =
+    Guid { d1: 0xc382_7890, d2: 0x4024, d3: 0x474c, d4: [0x98, 0xcf, 0x64, 0x5b, 0x51, 0xdc, 0x48, 0x74] };
+
+fn pc_list_iid(riid: &Guid) -> Option<&'static Guid> {
+    if *riid == IID_XBOX_GRAPHICS_COMMAND_LIST_GDK2504 {
+        Some(&crate::dma_list::IID_GRAPHICS_COMMAND_LIST)
+    } else {
+        None
+    }
+}
+
 /// Xbox slot 73 = command-list create. Xbox signature (read from the call site):
 ///   HRESULT (this, const Params* [rdx], ID3D12CommandAllocator* [r8],
 ///            ID3D12PipelineState* [r9], REFIID, void** ppList)
@@ -266,7 +277,20 @@ unsafe extern "system" fn create_command_list_x(
         unsafe { core::mem::transmute(*real_vtbl(real).add(12)) };
     let dma = !riid.is_null() && unsafe { *riid == crate::dma_list::IID_XBOX_DMA_COMMAND_LIST };
     let pc_riid = if dma { &crate::dma_list::IID_GRAPHICS_COMMAND_LIST as *const Guid } else { riid };
-    let hr = unsafe { f(real, node_mask, list_type, alloc, init_state, pc_riid, ppv) };
+    let mut hr = unsafe { f(real, node_mask, list_type, alloc, init_state, pc_riid, ppv) };
+    if hr == E_NOINTERFACE && !riid.is_null() {
+        if let Some(pc) = pc_list_iid(unsafe { &*riid }) {
+            static REMAP_LOGS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+            if REMAP_LOGS.fetch_add(1, Ordering::Relaxed) == 0 {
+                record(
+                    "d3d12_xs",
+                    "CreateCommandList",
+                    &format!("remapped console list iid {} to the PC list iid {}", guid_str(unsafe { &*riid }), guid_str(pc)),
+                );
+            }
+            hr = unsafe { f(real, node_mask, list_type, alloc, init_state, pc, ppv) };
+        }
+    }
     if hr == S_OK && !ppv.is_null() {
         // Hand the title a shim object (Xbox vtable layout + inert inline-buffer fields)
         // instead of the real PC command list; see cmdlist_wrap.
@@ -2195,5 +2219,14 @@ mod xsx_device8_tests {
         assert_eq!(out, &mut w as *mut DeviceWrapper as *mut c_void);
         assert_eq!(w.refs.load(Ordering::SeqCst), 2);
         assert_eq!(guid_str(&IID_XSX_DEVICE8), "{728f1fa2-ea11-4a9f-9b52-9b42a484d5c9}");
+    }
+
+    #[test]
+    fn gdk_2504_console_command_list_iid_maps_to_the_pc_list() {
+        let mapped = pc_list_iid(&IID_XBOX_GRAPHICS_COMMAND_LIST_GDK2504);
+        assert!(mapped.is_some_and(|p| *p == crate::dma_list::IID_GRAPHICS_COMMAND_LIST));
+        assert!(pc_list_iid(&crate::dma_list::IID_GRAPHICS_COMMAND_LIST).is_none());
+        assert!(pc_list_iid(&crate::dma_list::IID_XBOX_DMA_COMMAND_LIST).is_none());
+        assert!(pc_list_iid(&IID_IUNKNOWN).is_none());
     }
 }
