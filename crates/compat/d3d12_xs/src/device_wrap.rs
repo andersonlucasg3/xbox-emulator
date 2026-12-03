@@ -196,6 +196,35 @@ unsafe extern "system" fn create_descriptor_heap(
         // Keep the heap REAL (so it works when passed to SetDescriptorHeaps etc.);
         // patch the shared heap vtable once to fix the handle-getter ABI.
         crate::heap_wrap::ensure_patched(unsafe { *ppv });
+        {
+            let heap = unsafe { *ppv };
+            let hv = unsafe { *(heap as *const *const usize) };
+            let cpu_get: unsafe extern "system" fn(*mut c_void) -> u64 = unsafe { core::mem::transmute(*hv.add(9)) };
+            let cpu = unsafe { cpu_get(heap) };
+            extern "system" { fn GetModuleHandleW(n: *const u16) -> *mut c_void; }
+            let exe = unsafe { GetModuleHandleW(core::ptr::null()) } as usize;
+            let slot = (exe + 0x75DF188) as *mut u64;
+            let cur = unsafe { core::ptr::read_unaligned(slot) };
+            let want = std::env::var_os("TOMBOX_HEAP_CPU_FIXUP").map(|v| {
+                let s = v.to_string_lossy();
+                let t = s.trim();
+                if t.is_empty() || t == "1" {
+                    cpu
+                } else {
+                    let h = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")).unwrap_or(t);
+                    u64::from_str_radix(h, 16).unwrap_or(cpu)
+                }
+            });
+            match want {
+                Some(v) => {
+                    unsafe { core::ptr::write_unaligned(slot, v) };
+                    record("d3d12_xs", "heap.cpu_fixup", &format!(
+                        "heap={heap:p} cpu={cpu:#x} global={cur:#x} wrote={v:#x} global_after={:#x}",
+                        unsafe { core::ptr::read_unaligned(slot) }));
+                }
+                None => record("d3d12_xs", "heap.cpu_fixup", &format!("heap={heap:p} cpu={cpu:#x} global={cur:#x}")),
+            }
+        }
         if grew_ok {
             if let Some((_, orig_num)) = grown {
                 unsafe { crate::global_bind::note_heap(real, *ppv, orig_num) };
@@ -2177,6 +2206,37 @@ dev_stubs!(
     (d86,86),(d87,87),(d88,88),(d89,89),(d90,90),
 );
 
+static ROOT_SIG_FWD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+unsafe extern "system" fn create_root_signature(
+    this: *mut DeviceWrapper, mask: u32, blob: *const u8, len: usize, riid: *const Guid, ppv: *mut *mut c_void,
+) -> i32 {
+    let f: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const Guid, *mut *mut c_void) -> i32 =
+        unsafe { core::mem::transmute(ROOT_SIG_FWD.load(Ordering::Relaxed)) };
+    let pc = if blob.is_null() || len == 0 { None } else { unsafe { crate::rs_xbox::pc_blob_raw(blob, len) } };
+    let (bp, bl) = pc.as_ref().map_or((blob, len), |b| (b.as_ptr(), b.len()));
+    let mut hr = unsafe { f(this as *mut c_void, mask, blob, len, riid, ppv) };
+    if hr < 0 && pc.is_some() {
+        let hr2 = unsafe { f(this as *mut c_void, mask, bp, bl, riid, ppv) };
+        if hr2 >= 0 {
+            hr = hr2;
+        }
+    }
+    if hr < 0 {
+        let real = unsafe { (*this).real };
+        let rf: unsafe extern "system" fn(*mut c_void, u32, *const u8, usize, *const Guid, *mut *mut c_void) -> i32 =
+            unsafe { core::mem::transmute(*real_vtbl(real).add(16)) };
+        let hr3 = unsafe { rf(real, mask, bp, bl, riid, ppv) };
+        if hr3 >= 0 {
+            hr = hr3;
+        }
+    }
+    static N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    if N.fetch_add(1, Ordering::Relaxed) < 8 {
+        record("d3d12_xs", "CreateRootSignature", &format!("len={len} translated={} hr={hr:#010x}", pc.is_some()));
+    }
+    hr
+}
+
 pub(crate) fn vtable() -> *const usize {
     static VT: OnceLock<usize> = OnceLock::new();
     *VT.get_or_init(|| {
@@ -2248,6 +2308,8 @@ pub(crate) fn vtable() -> *const usize {
         crate::cbv_raw::hook_device(&mut v);
         crate::pso_lib::hook_device(&mut v);
         crate::cl_edition::install_device(&mut v);
+        ROOT_SIG_FWD.store(v[16], Ordering::Relaxed);
+        v[16] = create_root_signature as usize;
         Box::leak(v.into_boxed_slice()).as_ptr() as usize
     }) as *const usize
 }

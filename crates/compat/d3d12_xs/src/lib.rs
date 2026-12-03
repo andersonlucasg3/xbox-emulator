@@ -389,21 +389,82 @@ pub fn default_create_params_for(flags: u32, os_build: u32) -> [u32; 18] {
     p
 }
 
+static SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static SERIALIZE_VERSIONED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+unsafe fn blob_span(blob: *mut c_void) -> Option<(*const u8, usize)> {
+    if blob.is_null() { return None; }
+    let vt = unsafe { *(blob as *const *const usize) };
+    if vt.is_null() { return None; }
+    let get: unsafe extern "system" fn(*mut c_void) -> *const u8 = unsafe { core::mem::transmute(*vt.add(3)) };
+    let len: unsafe extern "system" fn(*mut c_void) -> usize = unsafe { core::mem::transmute(*vt.add(4)) };
+    let (p, n) = unsafe { (get(blob), len(blob)) };
+    if p.is_null() { return None; }
+    Some((p, n))
+}
+
+fn record_serialize(which: &str, seq: usize, desc: *const c_void, extra: &str, hr: i32, ppblob: *mut *mut c_void, pperror: *mut *mut c_void) {
+    let mut blob = String::new();
+    if hr >= 0 && !ppblob.is_null() {
+        let n = unsafe { blob_span(*ppblob) }.map(|(_, n)| n).unwrap_or(0);
+        blob = format!(" blob={n}");
+    }
+    let mut err = String::new();
+    if hr < 0 && !pperror.is_null() {
+        let text = match unsafe { blob_span(*pperror) } {
+            Some((p, n)) => {
+                let b = unsafe { core::slice::from_raw_parts(p, n) };
+                let z = b.iter().position(|&c| c == 0).unwrap_or(b.len()).min(400);
+                String::from_utf8_lossy(&b[..z]).into_owned()
+            }
+            None => "-".into(),
+        };
+        err = format!(" err={text:?}");
+    }
+    record(M, which, &format!("#{seq} desc={desc:p}{extra} hr={hr:#010x}{blob}{err}"));
+}
+
 #[no_mangle]
 pub extern "system" fn D3D12SerializeRootSignature(
     desc: *const c_void, version: u32, ppblob: *mut *mut c_void, pperror: *mut *mut c_void,
 ) -> i32 {
+    let seq = SERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let p = host_proc(b"D3D12SerializeRootSignature\0");
-    if p == 0 { return E_FAIL; }
-    unsafe { rs_xbox::serialize(core::mem::transmute(p), desc, version, ppblob, pperror) }
+    if p == 0 {
+        record(M, "D3D12SerializeRootSignature", &format!("#{seq} desc={desc:p} version={version:#x} host proc missing -> E_FAIL"));
+        return E_FAIL;
+    }
+    let hr = unsafe { rs_xbox::serialize(core::mem::transmute(p), desc, version, ppblob, pperror) };
+    if seq <= 16 || hr < 0 {
+        let flags = if desc.is_null() { None } else { Some(unsafe { core::ptr::read_unaligned((desc as *const u8).add(rs_xbox::DESC_FLAGS) as *const u32) }) };
+        let extra = match flags {
+            Some(f) => format!(" version={version:#x} flags={f:#010x}"),
+            None => format!(" version={version:#x} desc=null"),
+        };
+        record_serialize("D3D12SerializeRootSignature", seq, desc, &extra, hr, ppblob, pperror);
+    }
+    hr
 }
 
 #[no_mangle]
 pub extern "system" fn D3D12SerializeVersionedRootSignature(
     desc: *const c_void, ppblob: *mut *mut c_void, pperror: *mut *mut c_void,
 ) -> i32 {
+    let seq = SERIALIZE_VERSIONED_CALLS.fetch_add(1, Ordering::Relaxed) + 1;
     let p = host_proc(b"D3D12SerializeVersionedRootSignature\0");
-    if p == 0 { return E_FAIL; }
-    unsafe { rs_xbox::serialize_versioned(core::mem::transmute(p), desc, ppblob, pperror) }
+    if p == 0 {
+        record(M, "D3D12SerializeVersionedRootSignature", &format!("#{seq} desc={desc:p} host proc missing -> E_FAIL"));
+        return E_FAIL;
+    }
+    let hr = unsafe { rs_xbox::serialize_versioned(core::mem::transmute(p), desc, ppblob, pperror) };
+    if seq <= 16 || hr < 0 {
+        let flags = if desc.is_null() { None } else { Some(unsafe { core::ptr::read_unaligned((desc as *const u8).add(rs_xbox::VERSIONED_DESC_FLAGS) as *const u32) }) };
+        let extra = match flags {
+            Some(f) => format!(" flags={f:#010x}"),
+            None => " desc=null".to_string(),
+        };
+        record_serialize("D3D12SerializeVersionedRootSignature", seq, desc, &extra, hr, ppblob, pperror);
+    }
+    hr
 }
 

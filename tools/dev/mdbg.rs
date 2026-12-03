@@ -61,6 +61,7 @@ fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collec
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let exe = &args[1];
+    let exe_name = exe.rsplit(['\\','/']).next().unwrap().to_string();
     // Optional: --exebp <rva_hex> plants a breakpoint at exe_base+rva, dumps
     // registers on hit, and terminates. Used to bisect engine init.
     let mut exebp_rva: u64 = 0;
@@ -102,6 +103,9 @@ fn main() {
     let start = std::time::Instant::now();
     // Run-time limit in seconds (env MDBG_LIMIT, default 70).
     let limit = std::time::Duration::from_secs(std::env::var("MDBG_LIMIT").ok().and_then(|v| v.parse().ok()).unwrap_or(70));
+    let break_stop = std::env::var("MDBG_STOP_ON_BREAK").ok().as_deref() == Some("1");
+    let mask_debug = std::env::var("MDBG_MASK_DEBUG").ok().as_deref() == Some("1");
+    let mut ods_seen = false;
     let mut exc_count = 0u32;
     let mut gate = ExcGate::default();
     let mut av_captured = false;
@@ -116,6 +120,7 @@ fn main() {
         let ntdll = GetModuleHandleW(wide("ntdll.dll").as_ptr());
         GetProcAddress(ntdll, b"RtlExitUserProcess\0".as_ptr()) as u64
     };
+    let ntdll_base = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) as u64 };
     // Continuing breakpoint on CreateFileW to log .uproject opens.
     let tracefile = rest.iter().any(|a| a == "--tracefile");
     let cfw_fn = rest.iter().position(|a| a == "--fn").and_then(|i| rest.get(i + 1)).cloned()
@@ -179,7 +184,7 @@ fn main() {
             3 => { // CREATE_PROCESS: hFile(0), hProcess(8), hThread(16), lpBaseOfImage(24)
                 let base = rd_u64(&evt.u, 24);
                 exe_base = base;
-                modules.insert(base, exe.rsplit(['\\','/']).next().unwrap().to_string());
+                modules.insert(base, exe_name.clone());
                 // Plant a breakpoint at RtlExitUserProcess in the child.
                 if sink_addr != 0 && !sink_planted {
                     let mut orig = [0u8; 1];
@@ -209,6 +214,19 @@ fn main() {
                     let cc = [0xCCu8]; let mut wr = 0usize;
                     unsafe { WriteProcessMemory(hproc, cfw_addr as *mut c_void, cc.as_ptr(), 1, &mut wr); }
                     eprintln!("[trace] CreateFileW trace bp @0x{:x}", cfw_addr);
+                }
+                if mask_debug {
+                    let mut pbi = [0u8; 48];
+                    let q: unsafe extern "system" fn(HANDLE, u32, *mut c_void, u32, *mut u32) -> i32 = unsafe {
+                        std::mem::transmute(GetProcAddress(GetModuleHandleW(wide("ntdll.dll").as_ptr()), b"NtQueryInformationProcess\0".as_ptr()))
+                    };
+                    let mut ret = 0u32;
+                    let st = unsafe { q(hproc, 0, pbi.as_mut_ptr() as *mut c_void, 48, &mut ret) };
+                    let peb = rd_u64(&pbi, 8);
+                    let zero = [0u8];
+                    let mut wr = 0usize;
+                    let ok = unsafe { WriteProcessMemory(hproc, (peb + 2) as *mut c_void, zero.as_ptr(), 1, &mut wr) };
+                    eprintln!("[trace] mask-debug PEB=0x{peb:x} ntstatus=0x{st:x} BeingDebugged=0 write={ok}/{wr}");
                 }
             }
             6 => { // LOAD_DLL: hFile(0), lpBaseOfDll(8)
@@ -241,6 +259,7 @@ fn main() {
                     } else { String::from_utf8_lossy(&buf[..got]).into_owned() };
                     // The debug string includes its NUL terminator (and usually a newline).
                     let s = s.replace('\0', "");
+                    ods_seen = true;
                     println!("[ODS] {} {}", ods_ms(), s.trim_end_matches(['\n', '\r']));
                     heap::on_ods(hproc, evt.tid, exe_base, tids.len(), &s, &modules);
                 }
@@ -300,6 +319,18 @@ fn main() {
                     capture_exit_extra(hproc, evt.tid, &modules);
                     unsafe { TerminateProcess(hproc, code.unwrap_or(1)); }
                     status = DBG_CONTINUE;
+                } else if ecode == 0x80000003 && first != 0 {
+                    let site = module_site(addr, &modules);
+                    let loader = !ods_seen && addr >= ntdll_base && addr - ntdll_base < 0x400000;
+                    eprintln!("[BRK] site={} tid={} t_ms={}{}", site, evt.tid, start.elapsed().as_millis(), if loader { " loader=1" } else { "" });
+                    if break_stop && !loader {
+                        capture_regs(hproc, evt.tid);
+                        eprintln!("[BRK] stack scan at break:");
+                        capture_exit(hproc, evt.tid, exe_base, exe_size, &modules);
+                        eprintln!("[BRK] MDBG_STOP_ON_BREAK=1: terminating debuggee at this break");
+                        unsafe { TerminateProcess(hproc, ecode); }
+                    }
+                    status = DBG_CONTINUE;
                 } else if ecode == 0x80000003 || ecode == 0x4000001F {
                     status = DBG_CONTINUE; // loader/init breakpoint
                 } else if ecode == 0x40010006 || ecode == 0x4001000A {
@@ -324,7 +355,7 @@ fn main() {
                     status = DBG_CONTINUE;
                 } else {
                     exc_count += 1;
-                    let m = modules.range(..=addr).next_back().map(|(b,n)| format!("{} +0x{:x}", n, addr-b)).unwrap_or_else(|| "?".into());
+                    let m = module_site(addr, &modules);
                     let nparams = rd_u32(&evt.u, 24) as usize;
                     let info = |k: usize| if k < nparams.min(15) { rd_u64(&evt.u, 32 + 8 * k) } else { 0 };
                     let raised = m.to_ascii_lowercase().starts_with("kernelbase.dll");
@@ -343,6 +374,37 @@ fn main() {
                             ecode, addr, m, first, exc_name(ecode), extra, v.nth, start.elapsed().as_millis());
                     } else if v.nth == SITE_LOG_N + 1 {
                         eprintln!("[EXC] code=0x{:08X} site={} type={} repeats; further ones go to the summary only", ecode, site, ty.as_deref().unwrap_or("-"));
+                    }
+                    if ecode == 0xE06D7363 && v.log {
+                        let magic = info(0);
+                        let obj = info(1);
+                        eprintln!("[EXC] CPP firstChance={} addr=0x{:x} info=[0x{:x},0x{:x},0x{:x},0x{:x}]",
+                            first, addr, magic, obj, info(2), info(3));
+                        if magic == 0x1993_0520 || magic == 0x1993_0521 || magic == 0x1993_0522 {
+                            let mut eh = [0u8; 0x40];
+                            let mut got = 0usize;
+                            let ok = unsafe { ReadProcessMemory(hproc, obj as *const c_void, eh.as_mut_ptr(), eh.len(), &mut got) };
+                            eprintln!("[EXC] EHOBJ 0x{:x} read={ok} bytes={got}", obj);
+                            let mut row = 0usize;
+                            while row < got.min(0x40) {
+                                let end = (row + 16).min(got);
+                                let hex: Vec<String> = eh[row..end].iter().map(|b| format!("{b:02x}")).collect();
+                                eprintln!("[EHOBJ+0x{:02x}] {}", row, hex.join(" "));
+                                row += 16;
+                            }
+                            for off in [0x8usize, 0x10, 0x18] {
+                                if off + 4 <= got {
+                                    let val = rd_u32(&eh, off);
+                                    if val >> 28 == 8 {
+                                        eprintln!("[EHOBJ+0x{:02x}] u32=0x{:08x} possible HRESULT=0x{:08x}", off, val, val);
+                                    } else {
+                                        eprintln!("[EHOBJ+0x{:02x}] u32=0x{:08x}", off, val);
+                                    }
+                                }
+                            }
+                        }
+                        eprintln!("[EXC] C++ exception stack scan (BvhBuilder/EXE first 3 each):");
+                        exc_stack_frames(hproc, evt.tid, &modules, &exe_name);
                     }
                     if ecode == 0xC0000005 && !av_captured {
                         av_captured = true;
@@ -434,6 +496,10 @@ impl ExcGate {
 fn is_runtime_module(n: &str) -> bool {
     let n = n.to_ascii_lowercase();
     ["ntdll", "kernelbase", "kernel32", "vcruntime", "ucrtbase", "msvcp", "msvcrt", "concrt"].iter().any(|p| n.starts_with(p))
+}
+
+fn module_site(addr: u64, modules: &BTreeMap<u64, String>) -> String {
+    modules.range(..=addr).next_back().map(|(b, n)| format!("{} +0x{:x}", n, addr - b)).unwrap_or_else(|| "?".into())
 }
 
 fn first_caller(stack: &[u8], modules: &BTreeMap<u64, String>) -> Option<String> {
@@ -847,6 +913,36 @@ fn stack_module_firsts(stack: &[u8], modules: &BTreeMap<u64, String>) -> Vec<(us
         i += 8;
     }
     out
+}
+
+fn exc_stack_frames(hproc: HANDLE, tid: u32, modules: &BTreeMap<u64, String>, exe_name: &str) {
+    let hthread = unsafe { OpenThread(0x0008 | 0x0040, 0, tid) };
+    if hthread == 0 { return; }
+    let mut ctx = Ctx([0u8; 1256]);
+    ctx.0[0x30..0x34].copy_from_slice(&0x0010_0003u32.to_le_bytes());
+    let got_ctx = unsafe { GetThreadContext(hthread, ctx.0.as_mut_ptr()) } != 0;
+    unsafe { CloseHandle(hthread); }
+    if !got_ctx { return; }
+    let rsp = rd_u64(&ctx.0, 0x98);
+    let stack = read_until_fault(hproc, rsp, 0x4000);
+    let mut bvh = 0u32;
+    let mut exe_n = 0u32;
+    let mut i = 0;
+    while i + 8 <= stack.len() && (bvh < 3 || exe_n < 3) {
+        let v = rd_u64(&stack, i);
+        if let Some((b, n)) = modules.range(..=v).next_back() {
+            if v - b < 0x6000000 && v > 0x10000 {
+                if n.eq_ignore_ascii_case("XboxBvhBuilder.dll") && bvh < 3 {
+                    eprintln!("    [rsp+0x{:x}] {} +0x{:x}", i, n, v - b);
+                    bvh += 1;
+                } else if n.eq_ignore_ascii_case(exe_name) && exe_n < 3 {
+                    eprintln!("    [rsp+0x{:x}] {} +0x{:x}", i, n, v - b);
+                    exe_n += 1;
+                }
+            }
+        }
+        i += 8;
+    }
 }
 
 fn stack_strings(stack: &[u8], modules: &BTreeMap<u64, String>, mut deref: impl FnMut(u64) -> Vec<u8>) -> Vec<String> {
