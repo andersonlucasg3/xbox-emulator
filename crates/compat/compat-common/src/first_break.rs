@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
 const STATUS_BREAKPOINT: u32 = 0x8000_0003;
+const STATUS_ACCESS_VIOLATION: u32 = 0xC000_0005;
 const MEM_COMMIT: u32 = 0x1000;
 const PAGE_GUARD: u32 = 0x100;
 const PAGE_NOACCESS: u32 = 0x01;
@@ -36,6 +37,12 @@ static mut MOD_BASE: [u64; MODS] = [0; MODS];
 static mut MOD_END: [u64; MODS] = [0; MODS];
 static mut MOD_NAME: [&str; MODS] = ["", "", "", ""];
 static FIRED: AtomicBool = AtomicBool::new(false);
+static AV_FIRED: AtomicBool = AtomicBool::new(false);
+
+fn log_access_violation() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("TOMBOX_LOG_AV").ok().as_deref() == Some("1"))
+}
 
 unsafe fn rd_u32(p: *const u8) -> u32 {
     core::ptr::read_unaligned(p as *const u32)
@@ -184,24 +191,36 @@ unsafe extern "system" fn handler(exception_pointers: *mut *mut u8) -> i32 {
     if record.is_null() || context.is_null() {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if rd_u32(record) != STATUS_BREAKPOINT {
+    let code = rd_u32(record);
+    let av = code == STATUS_ACCESS_VIOLATION && log_access_violation();
+    if code != STATUS_BREAKPOINT && !av {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if FIRED.swap(true, Ordering::Relaxed) {
+    let fired = if av { &AV_FIRED } else { &FIRED };
+    if fired.swap(true, Ordering::Relaxed) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     let addr = rd_u64(record.add(0x10));
     let rsp = rd_u64(context.add(0x98));
-    let mut detail = format!("tid={} addr=0x{addr:x} site={} rsp=0x{rsp:x} frames:", GetCurrentThreadId(), site(addr));
+    let kind = if av { "av" } else { "break" };
+    let access = if av {
+        let op = rd_u64(record.add(0x20));
+        let fault = rd_u64(record.add(0x28));
+        format!(" access={} fault=0x{fault:x}", if op == 1 { "write" } else if op == 8 { "execute" } else { "read" })
+    } else {
+        String::new()
+    };
+    let mut detail = format!("tid={} addr=0x{addr:x} site={} rsp=0x{rsp:x}{access} frames:", GetCurrentThreadId(), site(addr));
     walk(context, &mut detail);
     detail.push_str(" stack:");
     stack_scan(rsp, &mut detail);
-    crate::record_raw("compat_common", "break", &detail);
+    crate::record_raw("compat_common", kind, &detail);
     EXCEPTION_CONTINUE_SEARCH
 }
 
 pub fn install() {
-    if std::env::var("TOMBOX_LOG_BREAK").ok().as_deref() != Some("1") {
+    let breaks = std::env::var("TOMBOX_LOG_BREAK").ok().as_deref() == Some("1");
+    if !breaks && !log_access_violation() {
         return;
     }
     static ONCE: std::sync::Once = std::sync::Once::new();

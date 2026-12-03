@@ -73,6 +73,35 @@ pub fn committed_flags(flags: u32) -> u32 {
     if flags & 0x8 != 0 && flags & 0x2 == 0 { flags & !0x8 } else { flags }
 }
 
+/// PC D3D12 rejects a texture whose flags combine `ALLOW_DEPTH_STENCIL` with
+/// `ALLOW_UNORDERED_ACCESS` (E_INVALIDARG on every format/initial state/clear value;
+/// reproduced on the hardware and WARP adapters). Xbox accepts the pair. Env
+/// `TOMBOX_DEPTH_UAV_STRIP=1|on` (default off) creates such a texture depth-only and drops
+/// the UAV flag; console-only high flag bits are masked as before either way.
+pub fn pc_texture_flags(flags: u32) -> u32 {
+    pc_texture_flags_with(flags, depth_uav_strip())
+}
+
+fn pc_texture_flags_with(flags: u32, on: bool) -> u32 {
+    depth_uav_strip_fix(flags & 0xFF, on)
+}
+
+fn depth_uav_strip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var("TOMBOX_DEPTH_UAV_STRIP").ok().as_deref().map(str::trim) {
+        Some("1") | Some("on") => true,
+        _ => false,
+    })
+}
+
+pub fn depth_uav_strip_enabled() -> bool {
+    depth_uav_strip()
+}
+
+fn depth_uav_strip_fix(flags: u32, on: bool) -> u32 {
+    if on && flags & 0x6 == 0x6 { flags & !0x4 } else { flags }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -92,5 +121,18 @@ mod tests {
         assert_eq!(committed_flags(0xa), 0xa);
         assert_eq!(committed_flags(0x4 | 0x8), 0x4);
         assert_eq!(committed_flags(0x1), 0x1);
+    }
+
+    #[test]
+    fn depth_stencil_with_uav_is_created_depth_only() {
+        assert_eq!(pc_texture_flags_with(0x6, true), 0x2);
+        assert_eq!(pc_texture_flags_with(0x6, false), 0x6);
+        assert_eq!(pc_texture_flags_with(0x2, true), 0x2);
+        assert_eq!(pc_texture_flags_with(0x4, true), 0x4);
+        assert_eq!(pc_texture_flags_with(0x5, true), 0x5);
+        assert_eq!(pc_texture_flags_with(0xe, true), 0xa);
+        assert_eq!(pc_texture_flags_with(0x8030_0006, true), 0x2);
+        assert_eq!(pc_texture_flags_with(0x8030_0006, false), 0x6);
+        assert_eq!(pc_texture_flags_with(0x300003, true), 0x3);
     }
 }

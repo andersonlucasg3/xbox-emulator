@@ -408,14 +408,32 @@ unsafe fn create_2d(d: &Tex2DDesc, out: *mut *mut c_void, who: &str) -> i32 {
 
 const FALLBACK_FORMATS: [u32; 10] = [10, 11, 12, 13, 16, 17, 28, 29, 30, 41];
 
+/// Fallback layouts to try for a console format the crate does not model, in order: first
+/// every modeled format with the same bits per pixel (the layout size follows the pixel
+/// size), then the fixed list for whatever matched. Formats outside the modeled table have
+/// no layout model, so the fallback is a size approximation only.
+fn fallback_candidates(bpp: u8) -> Vec<u32> {
+    if bpp == 0 {
+        return Vec::new();
+    }
+    let mut out: Vec<u32> = formats::FORMATS
+        .iter()
+        .filter(|f| formats::BITS_PER_PIXEL[(f.dxgi & 0xff) as usize] == bpp)
+        .map(|f| f.dxgi)
+        .collect();
+    for f in FALLBACK_FORMATS {
+        if formats::BITS_PER_PIXEL[(f & 0xff) as usize] == bpp && !out.contains(&f) {
+            out.push(f);
+        }
+    }
+    out
+}
+
 unsafe fn create_2d_fallback(d: &Tex2DDesc, out: *mut *mut c_void, who: &str) -> Option<i32> {
     let bpp = formats::BITS_PER_PIXEL[(d.format & 0xff) as usize];
     record(M, who, &format!("fallback attempt bpp={bpp} orig_format={}", d.format));
     let mut cand = *d;
-    for f in FALLBACK_FORMATS {
-        if formats::BITS_PER_PIXEL[(f & 0xff) as usize] != bpp {
-            continue;
-        }
+    for f in fallback_candidates(bpp) {
         cand.format = f;
         if let Ok(mut l) = layout::compute(&cand) {
             l.desc = *d;
@@ -722,6 +740,16 @@ mod tests {
         assert_eq!((t.swizzle_mode, t.bind_flags, t.usage), (0, 0xa0, 3));
         let d = D3D12Desc { layout: 3, ..d };
         assert_eq!(d.to_tex2d().unwrap_err().hr(), E_INVALIDARG);
+    }
+
+    #[test]
+    fn fallback_candidates_keep_the_pixel_size() {
+        let c16 = fallback_candidates(16);
+        assert!(c16.contains(&56), "a modeled 16-bit format is offered for a console 16-bpp format: {c16:?}");
+        assert!(c16.iter().all(|f| formats::BITS_PER_PIXEL[(f & 0xff) as usize] == 16), "{c16:?}");
+        let c64 = fallback_candidates(64);
+        assert!(c64.iter().all(|f| formats::BITS_PER_PIXEL[(f & 0xff) as usize] == 64), "{c64:?}");
+        assert!(fallback_candidates(0).is_empty());
     }
 
     #[test]

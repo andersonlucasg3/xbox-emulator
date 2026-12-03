@@ -2264,11 +2264,18 @@ pub(crate) unsafe extern "system" fn create_placed_resource_x(
     let orig: [u8; 0x38] = unsafe { core::slice::from_raw_parts(pdesc, 0x38) }.try_into().unwrap();
     let mut d = orig;
     let dim = u32::from_le_bytes(d[0..4].try_into().unwrap());
-    let init_state = crate::xone_barrier::initial_state(dim, init_state);
+    let mut init_state = crate::xone_barrier::initial_state(dim, init_state);
     let flags = u32::from_le_bytes(d[0x30..0x34].try_into().unwrap());
     d[8..16].copy_from_slice(&0u64.to_le_bytes()); // Alignment: let the host choose
     d[0x2c..0x30].copy_from_slice(&(if dim == 1 { 1u32 } else { 0u32 }).to_le_bytes()); // Layout: ROW_MAJOR for buffers, UNKNOWN for textures (Xbox tile modes have no PC meaning)
-    d[0x30..0x34].copy_from_slice(&(flags & 0xFF).to_le_bytes());
+    let pc_flags = crate::xone_tex::pc_texture_flags(flags);
+    d[0x30..0x34].copy_from_slice(&pc_flags.to_le_bytes());
+    let dropped_uav_state = pc_flags != flags & 0xFF && init_state & 0x8 != 0;
+    if dropped_uav_state {
+        // The UAV initial state needs ALLOW_UNORDERED_ACCESS on PC; the resource is a
+        // depth-only texture now, so start it in COMMON and let the title's barriers move it.
+        init_state &= !0x8;
+    }
     let heap: [u32; 5] = [1 /* DEFAULT */, 0, 0, 1, 1];
     let f: unsafe extern "system" fn(*mut c_void, *const u32, u32, *const u8, u32, *const c_void, *const Guid, *mut *mut c_void) -> i32 =
         unsafe { core::mem::transmute(*real_vtbl(real).add(27)) };
@@ -2289,6 +2296,18 @@ pub(crate) unsafe extern "system" fn create_placed_resource_x(
         record("d3d12_xs", "CreatePlacedResourceX", &format!(
             "#{n} va={va:#x} state={init_state:#x} clear={pclear:p} {} -> {how} hr={hr:#010x} res={:p}",
             desc_str(&orig), unsafe { *ppv }));
+    }
+    if pc_flags != flags & 0xFF {
+        static D: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let k = D.fetch_add(1, Ordering::Relaxed);
+        if k < 8 || k.is_power_of_two() {
+            record("d3d12_xs", "CreatePlacedResourceX", &format!(
+                "#{k} flags={flags:#x}: PC D3D12 rejects ALLOW_DEPTH_STENCIL with ALLOW_UNORDERED_ACCESS on a texture (E_INVALIDARG for any state/clear); created depth-only{} for va={va:#x} {} -> state={init_state:#x} hr={hr:#010x}",
+                if dropped_uav_state { ", UAV initial state -> COMMON" } else { "" }, desc_str(&orig)));
+        }
+    }
+    if hr >= 0 && pc_flags != flags & 0xFF {
+        stripped_uav_note(unsafe { *ppv } as usize);
     }
     if hr >= 0 {
         // One reference for the placement registry (released by upload.rs).
@@ -2313,6 +2332,44 @@ pub(crate) unsafe extern "system" fn create_placed_resource_x(
         }
     }
     hr
+}
+
+// Console textures may carry ALLOW_DEPTH_STENCIL|ALLOW_UNORDERED_ACCESS together; PC D3D12
+// rejects that flag pair, so `create_placed_resource_x` creates them depth-only (see
+// `xone_tex::pc_texture_flags`). Creating a UAV view on such a resource would remove the PC
+// device (DXGI_ERROR_INVALID_CALL), so the title-facing CreateUnorderedAccessView writes a
+// null view for those resources: the console UAV writes are dropped and reads return zero,
+// but the run keeps going and each view is logged. Installed only with the flag fix on.
+static STRIPPED_UAV: std::sync::Mutex<Option<std::collections::HashSet<usize>>> = std::sync::Mutex::new(None);
+
+fn stripped_uav_note(res: usize) {
+    if res != 0 {
+        STRIPPED_UAV.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(std::collections::HashSet::new).insert(res);
+    }
+}
+
+fn stripped_uav_is(res: usize) -> bool {
+    res != 0 && STRIPPED_UAV.lock().unwrap_or_else(|e| e.into_inner()).as_ref().is_some_and(|s| s.contains(&res))
+}
+
+unsafe extern "system" fn create_uav_stripped(
+    this: *mut DeviceWrapper, res: *mut c_void, counter: *mut c_void, pdesc: *const u8, dest: usize,
+) {
+    let real = unsafe { (*this).real };
+    let f: unsafe extern "system" fn(*mut c_void, *mut c_void, *mut c_void, *const u8, usize) =
+        unsafe { core::mem::transmute(*real_vtbl(real).add(19)) };
+    if !res.is_null() && !pdesc.is_null() && stripped_uav_is(res as usize) {
+        static N: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        unsafe { f(real, core::ptr::null_mut(), core::ptr::null_mut(), pdesc, dest) };
+        if n < 16 || n.is_power_of_two() {
+            record("d3d12_xs", "CreateUnorderedAccessView", &format!(
+                "#{n} UAV view on a console depth+UAV texture {res:p} created depth-only on PC: view written as null, UAV writes dropped and reads return zero; desc={:02x?}",
+                unsafe { core::slice::from_raw_parts(pdesc, 40) }));
+        }
+        return;
+    }
+    unsafe { f(real, res, counter, pdesc, dest) };
 }
 
 /// Xbox slot 61: extended sampler create, `(this, const XboxSamplerDesc*, D3D12_CPU_DESCRIPTOR_HANDLE)`.
@@ -2492,6 +2549,10 @@ pub(crate) fn vtable() -> *const usize {
         crate::title_heap::hook_device(&mut v);
         crate::console_slots_mesh::install_device(&mut v);
         crate::depth_uav::hook_device(&mut v);
+        if crate::xone_tex::depth_uav_strip_enabled() && !crate::depth_uav::enabled() {
+            v[19] = create_uav_stripped as usize;
+            record("d3d12_xs", "slots", "device slot 19 -> null UAV views on console depth+UAV textures created depth-only (TOMBOX_DEPTH_UAV_STRIP)");
+        }
         crate::ecl_probe::install_device(&mut v);
         crate::cbv_raw::hook_device(&mut v);
         crate::pso_lib::hook_device(&mut v);
